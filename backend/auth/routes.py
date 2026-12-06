@@ -5,6 +5,7 @@ TaskPilot Cloud Authentication API Router (/api/auth/*)
 
 from __future__ import annotations
 
+import logging
 import urllib.parse
 from typing import Optional
 
@@ -19,6 +20,7 @@ from .dependencies import (
     get_current_principal,
     require_csrf,
 )
+from .email_service import EmailDeliveryError, UnconfiguredEmailProvider
 from .google_oidc import GoogleOAuthError
 from .rate_limit import RateLimitExceededError
 from .schemas import (
@@ -39,6 +41,20 @@ from .schemas import (
 from .service import AuthService, AuthValidationError, AuthenticationFailedError
 
 router = APIRouter()
+logger = logging.getLogger("taskpilot.auth")
+
+
+def _retire_previous_web_session(request: Request, svc: AuthService, new_raw_cookie: str) -> None:
+    """Revoke the session this browser was signed in with before this sign-in (account
+    switch or re-login). Best effort: a failure here must never block the new sign-in."""
+    try:
+        svc.revoke_replaced_web_session(
+            previous_raw_token=request.cookies.get(svc.settings.cookie_name),
+            new_raw_token=new_raw_cookie,
+            ip_address=get_client_ip(request),
+        )
+    except Exception as exc:  # noqa: BLE001 - logged by class name only, never token values
+        logger.warning("Could not revoke the previous web session (%s).", type(exc).__name__)
 
 
 def _set_web_session_cookie(response: Response, svc: AuthService, raw_cookie: str) -> None:
@@ -62,13 +78,27 @@ def _clear_web_session_cookie(response: Response, svc: AuthService) -> None:
     )
 
 
+def _google_configured(svc: AuthService) -> bool:
+    try:
+        svc.settings.validate_google_configured()
+    except RuntimeError:
+        return False
+    return True
+
+
+def _email_unavailable(err: EmailDeliveryError) -> HTTPException:
+    # The message is user-safe (see EmailDeliveryError); details are in the server log.
+    return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(err))
+
+
 @router.get("/capabilities", response_model=AuthCapabilitiesResponse)
 def auth_capabilities(svc: AuthService = Depends(get_auth_service)):
     return AuthCapabilitiesResponse(
         runtime_mode=svc.settings.runtime_mode,
         env=svc.settings.env,
         email_mode=svc.settings.email_mode,
-        google_oauth_enabled=bool(svc.settings.google_client_id and svc.settings.google_client_secret),
+        email_delivery_ready=not isinstance(svc.email_provider, UnconfiguredEmailProvider),
+        google_oauth_enabled=_google_configured(svc),
         web_max_file_bytes=svc.settings.web_max_file_bytes,
         web_max_batch_bytes=svc.settings.web_max_batch_bytes,
         desktop_offline_grace_hours=max(1, svc.settings.desktop_offline_lease_ttl_seconds // 3600),
@@ -105,6 +135,8 @@ def register_start(
         return GenericMessageResponse(message=msg)
     except AuthValidationError as val_err:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err)) from val_err
+    except EmailDeliveryError as mail_err:
+        raise _email_unavailable(mail_err) from mail_err
     except RateLimitExceededError as rl_err:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -125,6 +157,8 @@ def otp_request(
             ip_address=get_client_ip(request),
         )
         return GenericMessageResponse(message=msg)
+    except EmailDeliveryError as mail_err:
+        raise _email_unavailable(mail_err) from mail_err
     except RateLimitExceededError as rl_err:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -149,6 +183,7 @@ def otp_verify_web(
             user_agent=request.headers.get("user-agent"),
             ip_address=get_client_ip(request),
         )
+        _retire_previous_web_session(request, svc, raw_cookie)
         _set_web_session_cookie(response, svc, raw_cookie)
         return auth_resp
     except AuthenticationFailedError as auth_err:
@@ -206,13 +241,35 @@ def google_oauth_start(
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(cfg_err)) from cfg_err
 
 
+def _web_oauth_error_redirect(svc: AuthService, reason: str) -> RedirectResponse:
+    # Only a short fixed reason code is passed to the web app, never internal details.
+    # The tp_oauth_tx cookie is intentionally NOT cleared here: a forged callback must
+    # not be able to cancel a legitimate in-progress sign-in (it expires on its own).
+    params = urllib.parse.urlencode({"auth_error": reason})
+    return RedirectResponse(url=f"{svc.settings.web_app_base_url}/?{params}", status_code=status.HTTP_302_FOUND)
+
+
 @router.get("/google/callback")
 def google_oauth_callback(
     request: Request,
-    code: str = Query(..., min_length=1),
-    state: str = Query(..., min_length=1),
+    code: Optional[str] = Query(None),
+    state: Optional[str] = Query(None),
+    error: Optional[str] = Query(None),
     svc: AuthService = Depends(get_auth_service),
 ):
+    # A browser that started a *web* sign-in carries the tp_oauth_tx cookie. For those
+    # users, failures are sent back to the app UI instead of showing raw JSON errors.
+    # Desktop (loopback/PKCE) flows keep JSON errors until the Phase 1D bridge exists.
+    is_web_flow = bool(request.cookies.get("tp_oauth_tx"))
+
+    if error or not code or not state:
+        if is_web_flow:
+            return _web_oauth_error_redirect(svc, "google_cancelled" if error else "google_failed")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Google sign-in was cancelled or returned an incomplete response.",
+        )
+
     try:
         result = svc.handle_google_callback(
             code=code,
@@ -223,12 +280,15 @@ def google_oauth_callback(
             ip_address=get_client_ip(request),
         )
     except (AuthenticationFailedError, GoogleOAuthError) as auth_err:
+        if is_web_flow:
+            return _web_oauth_error_redirect(svc, "google_failed")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(auth_err)) from auth_err
 
     outcome = result["outcome"]
     if outcome == "web_authenticated":
         redirect = RedirectResponse(url=f"{svc.settings.web_app_base_url}/", status_code=status.HTTP_302_FOUND)
         redirect.delete_cookie(key="tp_oauth_tx", domain=svc.settings.cookie_domain, path="/api/auth/google")
+        _retire_previous_web_session(request, svc, result["session_cookie"])
         _set_web_session_cookie(redirect, svc, result["session_cookie"])
         return redirect
 
@@ -277,6 +337,7 @@ def google_complete_registration(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(auth_err)) from auth_err
 
     if result["outcome"] == "web_authenticated":
+        _retire_previous_web_session(request, svc, result["session_cookie"])
         _set_web_session_cookie(response, svc, result["session_cookie"])
         return result["response"]
 

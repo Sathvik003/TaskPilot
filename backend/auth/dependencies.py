@@ -46,8 +46,7 @@ def build_auth_service(
         if cfg.database_url:
             repo = PostgresAuthRepository(cfg.database_url)
         else:
-            db_path = cfg.sqlite_auth_db_path or ":memory:"
-            repo = SQLiteAuthRepository(db_path)
+            repo = SQLiteAuthRepository(cfg.resolve_sqlite_auth_path())
         repo.apply_migrations()
 
     email_impl = email_provider or build_email_provider(cfg)

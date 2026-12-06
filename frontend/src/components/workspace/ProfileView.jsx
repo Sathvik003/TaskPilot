@@ -8,7 +8,6 @@ import {
   Settings,
   HardDrive,
   SlidersHorizontal,
-  Shield,
   FolderOpen,
   History,
   FileSearch,
@@ -17,6 +16,8 @@ import {
   ArrowUpRight,
 } from 'lucide-react';
 import { useWorkspace } from '../../context/workspaceStore';
+import { accountInitials, useSignedInAccount } from '../../context/authStore';
+import AccountSection from './AccountSection';
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{2,32}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -75,6 +76,9 @@ export default function ProfileView() {
     sessionsList,
     navigateToSection,
   } = useWorkspace();
+  // Signed in: the header shows the TaskPilot account. The local profile below stays a
+  // separate, device-only profile (per-account local data separation is Phase 2B).
+  const account = useSignedInAccount();
 
   const [displayName, setDisplayName] = useState(userProfile.displayName || '');
   const [initials, setInitials] = useState(userProfile.initials || '');
@@ -192,7 +196,7 @@ export default function ProfileView() {
               Account & Profile
             </h2>
             <p className="text-sm text-[#85858D]">
-              Manage your local desktop identity, workspace summary, and default preferences.
+              Your TaskPilot account, local desktop profile, workspace summary, and default preferences.
             </p>
           </div>
         </div>
@@ -211,31 +215,50 @@ export default function ProfileView() {
       <div className="desk-card rounded-2xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-5">
         <div className="flex items-start sm:items-center gap-4 min-w-0">
           <div className="w-16 h-16 sm:w-[72px] sm:h-[72px] rounded-2xl bg-[#202126] text-white font-display font-bold text-2xl flex items-center justify-center shadow-md flex-shrink-0 select-none ring-4 ring-[#7770E8]/15">
-            {previewInitials}
+            {account ? accountInitials(account) : previewInitials}
           </div>
-          <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-lg font-bold text-[#191A1D] font-display truncate max-w-[260px] sm:max-w-md">
-                {displayName.trim() || 'TaskPilot User'}
-              </h3>
-              <span className="px-2.5 py-0.5 rounded-full bg-[#7770E8]/10 border border-[#7770E8]/25 text-[#5E56D6] text-[10px] font-semibold">
-                Local Desktop Profile
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[#5A5B63]">
-              {username.trim() && (
-                <span className="font-mono text-[#191A1D]">@{username.trim()}</span>
-              )}
-              <span className="truncate">
-                {email.trim() || 'No email address set'}
-              </span>
-            </div>
-            {description.trim() && (
-              <p className="text-xs text-[#85858D] line-clamp-2 max-w-xl pt-0.5">
-                {description.trim()}
+          {account ? (
+            <div className="min-w-0 space-y-1" data-testid="profile-identity-account">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-lg font-bold text-[#191A1D] font-display truncate max-w-[260px] sm:max-w-md">
+                  {account.full_name || account.email}
+                </h3>
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-semibold">
+                  <CheckCircle2 size={10} /> Signed in · TaskPilot Account
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[#5A5B63]">
+                <span className="truncate">{account.email}</span>
+              </div>
+              <p className="text-[11px] text-[#85858D] pt-0.5">
+                Local desktop profile on this device: {displayName.trim() || 'TaskPilot User'}
               </p>
-            )}
-          </div>
+            </div>
+          ) : (
+            <div className="min-w-0 space-y-1" data-testid="profile-identity-local">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-lg font-bold text-[#191A1D] font-display truncate max-w-[260px] sm:max-w-md">
+                  {displayName.trim() || 'TaskPilot User'}
+                </h3>
+                <span className="px-2.5 py-0.5 rounded-full bg-[#7770E8]/10 border border-[#7770E8]/25 text-[#5E56D6] text-[10px] font-semibold">
+                  Local Desktop Profile
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[#5A5B63]">
+                {username.trim() && (
+                  <span className="font-mono text-[#191A1D]">@{username.trim()}</span>
+                )}
+                <span className="truncate">
+                  {email.trim() || 'No email address set'}
+                </span>
+              </div>
+              {description.trim() && (
+                <p className="text-xs text-[#85858D] line-clamp-2 max-w-xl pt-0.5">
+                  {description.trim()}
+                </p>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
@@ -244,6 +267,9 @@ export default function ProfileView() {
           </span>
         </div>
       </div>
+
+      {/* ── TaskPilot Account (Phase 1C Cloud Auth), shown first ── */}
+      <AccountSection />
 
       {/* ── Main Two-Column Account Layout ───────────────────── */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -254,10 +280,12 @@ export default function ProfileView() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-[#191A1D] font-display">
-                  Personal Information
+                  {account ? 'Local Desktop Profile (this device)' : 'Personal Information'}
                 </h3>
                 <p className="text-xs text-[#85858D] mt-0.5">
-                  Updates your local TaskPilot profile stored on this device.
+                  {account
+                    ? 'Stored only on this device and shared by everyone who uses it. It is separate from your TaskPilot account and is not synced.'
+                    : 'Updates your local TaskPilot profile stored on this device.'}
                 </p>
               </div>
               {feedback && (
@@ -442,29 +470,6 @@ export default function ProfileView() {
               </div>
             </div>
           </form>
-
-          {/* ── E. Account and Privacy Information ──────────────── */}
-          <div className="desk-card rounded-2xl p-6 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Shield size={15} className="text-[#7770E8]" />
-                <h3 className="text-sm font-bold text-[#191A1D] font-display">
-                  Account & Privacy Information
-                </h3>
-              </div>
-              <span className="px-2.5 py-1 rounded-full bg-[#F5F5F2] border border-[#191A1D]/[0.1] text-[10px] font-mono font-semibold text-[#5A5B63]">
-                Authentication not configured
-              </span>
-            </div>
-            <p className="text-xs text-[#5A5B63] leading-relaxed">
-              Your TaskPilot profile is stored exclusively in local desktop/browser storage on this machine.
-              No external account authentication, password sync, or cloud upload is enabled.
-            </p>
-            <div className="p-3 rounded-xl bg-[#F5F5F2]/80 border border-[#191A1D]/[0.06] text-[11px] text-[#85858D] flex flex-wrap items-center justify-between gap-2">
-              <span>Storage location: local application storage</span>
-              <span className="font-mono text-[#5A5B63]">taskpilot_user_profile</span>
-            </div>
-          </div>
         </div>
 
         {/* Right Column: Workspace Information + Preferences */}

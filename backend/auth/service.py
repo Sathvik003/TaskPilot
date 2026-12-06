@@ -892,6 +892,38 @@ class AuthService:
             )
         return revoked
 
+    def revoke_replaced_web_session(
+        self,
+        *,
+        previous_raw_token: Optional[str],
+        new_raw_token: str,
+        ip_address: Optional[str],
+    ) -> bool:
+        """After a successful web sign-in, revoke the session whose cookie this browser
+        presented before (e.g. when switching accounts), because the new cookie replaces it.
+
+        Only that one session is touched: it must be a web session, still unrevoked, and
+        not the session just created. Other devices and desktop sessions are never affected.
+        """
+        if not previous_raw_token or previous_raw_token == new_raw_token:
+            return False
+        sess = self.repo.get_session_by_token_hash(hash_opaque_token(previous_raw_token))
+        if not sess or sess.get("platform") != "web" or sess.get("revoked_at") is not None:
+            return False
+        now = self._now()
+        session_id, user_id = str(sess["id"]), str(sess["user_id"])
+        revoked = self.repo.revoke_session(session_id=session_id, user_id=user_id, now=now)
+        if revoked:
+            self.repo.log_audit_event(
+                user_id=user_id,
+                event_type="session_replaced",
+                platform="web",
+                ip_address=ip_address,
+                metadata={"session_id": session_id},
+                now=now,
+            )
+        return revoked
+
     def logout_desktop_by_refresh(self, *, refresh_token: str, ip_address: Optional[str]) -> bool:
         sess = self.repo.get_session_by_token_hash(hash_opaque_token(refresh_token))
         if not sess or sess.get("platform") != "desktop":

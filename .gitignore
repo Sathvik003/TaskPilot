@@ -22,6 +22,12 @@ service-account*.json
 *.db-journal
 *.sqlite
 *.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
 
 # Verified database backups (private user data; kept locally only)
 backend/backups/

@@ -186,6 +186,7 @@ class AuthCapabilitiesResponse(BaseModel):
     runtime_mode: str
     env: str
     email_mode: str
+    email_delivery_ready: bool = True
     google_oauth_enabled: bool
     web_max_file_bytes: int
     web_max_batch_bytes: int

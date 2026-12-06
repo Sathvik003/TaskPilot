@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useWorkspace } from '../../context/workspaceStore';
+import { accountInitials, useSignedInAccount } from '../../context/authStore';
 import { getRollbackJobNotificationId } from '../../utils/rollbackNotificationUtils';
 import ViewportPopover from './ViewportPopover';
 
@@ -45,6 +46,10 @@ export default function TopBar() {
     error,
     setError,
   } = useWorkspace();
+  // Signed in: show the TaskPilot account; otherwise the local desktop profile.
+  const account = useSignedInAccount();
+  const avatarName = account ? account.full_name || account.email : userProfile.displayName;
+  const avatarInitials = account ? accountInitials(account) : userProfile.initials;
 
   const [showNotifications, setShowNotifications] = useState(false);
   const [searchFocused, setSearchFocused] = useState(false);
@@ -329,14 +334,14 @@ export default function TopBar() {
           type="button"
           onClick={() => navigateToSection('profile')}
           aria-label="Open User Profile"
-          title={`${userProfile.displayName} — Open Profile`}
+          title={account ? `${avatarName} (${account.email}) — Open Profile` : `${avatarName} — Open Profile`}
           className={`w-8 h-8 rounded-full text-xs font-semibold flex items-center justify-center shadow-sm transition-all cursor-pointer select-none ${
             activeNav === 'profile'
               ? 'bg-[#7770E8] text-white ring-2 ring-[#7770E8]/35'
               : 'bg-[#202126] hover:bg-[#32343C] text-white'
           }`}
         >
-          {userProfile.initials}
+          {avatarInitials}
         </button>
       </div>
     </header>

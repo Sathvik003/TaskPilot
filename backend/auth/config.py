@@ -14,7 +14,25 @@ from typing import List, Optional, Tuple
 from dotenv import load_dotenv
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = BACKEND_DIR.parent
 load_dotenv(dotenv_path=BACKEND_DIR / ".env")
+
+AUTH_SQLITE_FILENAME = "taskpilot_auth.sqlite3"
+
+
+def default_auth_sqlite_path() -> Path:
+    """Per-user location for the local development auth database (outside the repository):
+    %LOCALAPPDATA%\\TaskPilot\\auth\\taskpilot_auth.sqlite3."""
+    base = os.getenv("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(base) / "TaskPilot" / "auth" / AUTH_SQLITE_FILENAME
+
+
+def _is_inside(path: Path, folder: Path) -> bool:
+    try:
+        path.relative_to(folder)
+        return True
+    except ValueError:
+        return False
 
 _PLACEHOLDER_PREFIXES = ("CHANGE_ME", "YOUR_", "REPLACE_", "<")
 
@@ -52,6 +70,30 @@ def _parse_proxy_hops(raw: Optional[str]) -> int:
     if value < 0 or value > 5:
         raise ValueError("TASKPILOT_TRUSTED_PROXY_HOPS must be between 0 and 5.")
     return value
+
+
+def _parse_port(raw: Optional[str], default: int) -> int:
+    """Invalid values become 0 so email_delivery_problem() can report them clearly
+    instead of crashing every auth request at settings load."""
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return 0
+
+
+def _normalize_app_password(raw: Optional[str]) -> Optional[str]:
+    # Google shows App Passwords as "abcd efgh ijkl mnop"; the spaces are not part of it.
+    if raw is None:
+        return None
+    cleaned = "".join(raw.split())
+    return cleaned or None
+
+
+EMAIL_MODES: Tuple[str, ...] = ("gmail", "resend", "mock")
+REAL_EMAIL_MODES: Tuple[str, ...] = ("gmail", "resend")
+_GMAIL_USER_PLACEHOLDER = "yourgmail@gmail.com"
 
 
 DEFAULT_DEV_ORIGINS: Tuple[str, ...] = (
@@ -119,6 +161,12 @@ class AuthSettings:
     # Number of trusted reverse proxies in front of the API (0 = trust none,
     # ignore X-Forwarded-For). Must be confirmed for the real Render setup.
     trusted_proxy_hops: int = 0
+    # Gmail SMTP provider (TASKPILOT_EMAIL_MODE=gmail). The app password is excluded
+    # from repr() so it can never end up in a log line or traceback by accident.
+    gmail_smtp_user: Optional[str] = None
+    gmail_app_password: Optional[str] = field(default=None, repr=False)
+    gmail_smtp_host: str = "smtp.gmail.com"
+    gmail_smtp_port: int = 587
 
     @property
     def is_production(self) -> bool:
@@ -130,15 +178,14 @@ class AuthSettings:
             raise ValueError(f"Unsupported TASKPILOT_ENV: {self.env}")
         if self.runtime_mode not in ("desktop", "cloud"):
             raise ValueError(f"Unsupported TASKPILOT_RUNTIME_MODE: {self.runtime_mode}")
-        if self.email_mode not in ("mock", "resend"):
-            raise ValueError(f"Unsupported TASKPILOT_EMAIL_MODE: {self.email_mode}")
+        if self.email_mode not in EMAIL_MODES:
+            raise ValueError(
+                f"Unsupported TASKPILOT_EMAIL_MODE: {self.email_mode} (use one of: gmail, resend; mock is tests-only)"
+            )
 
-        if self.email_mode == "resend":
-            if _is_placeholder(self.resend_api_key):
-                raise RuntimeError("RESEND_API_KEY must be set when TASKPILOT_EMAIL_MODE=resend.")
-            if _is_placeholder(self.resend_from_email):
-                raise RuntimeError("RESEND_FROM_EMAIL must be set when TASKPILOT_EMAIL_MODE=resend.")
-
+        # Outside production a missing/invalid email setup does NOT stop the backend
+        # (file organizer, converter etc. keep working). Instead the email provider
+        # refuses every send with a clear error - see build_email_provider().
         if self.is_production:
             missing = []
             if _is_placeholder(self.database_url):
@@ -147,14 +194,87 @@ class AuthSettings:
                 missing.extend(["TASKPILOT_OTP_PEPPER", "TASKPILOT_CSRF_SECRET"])
             if _is_placeholder(self.jwt_private_key_pem):
                 missing.append("TASKPILOT_JWT_PRIVATE_KEY_PEM or TASKPILOT_JWT_PRIVATE_KEY_PATH")
-            if self.email_mode != "resend":
-                missing.append("TASKPILOT_EMAIL_MODE=resend")
+            if self.email_mode not in REAL_EMAIL_MODES or self.email_delivery_problem():
+                missing.append(
+                    "TASKPILOT_EMAIL_MODE=gmail (GMAIL_SMTP_USER, GMAIL_APP_PASSWORD) "
+                    "or TASKPILOT_EMAIL_MODE=resend (RESEND_API_KEY, RESEND_FROM_EMAIL)"
+                )
             if not self.cookie_secure:
                 missing.append("TASKPILOT_COOKIE_SECURE=true")
             if missing:
                 raise RuntimeError(
                     "Missing required production auth configuration: " + ", ".join(missing)
                 )
+
+    def email_delivery_problem(self) -> Optional[str]:
+        """Returns why real email delivery is unavailable, or None when it is ready.
+
+        Never includes secret values in the returned text.
+        """
+        if self.email_mode == "mock":
+            if self.env == "test":
+                return None
+            return (
+                "TASKPILOT_EMAIL_MODE=mock is only allowed for automated tests (TASKPILOT_ENV=test). "
+                "Set TASKPILOT_EMAIL_MODE=resend in backend/.env."
+            )
+        if self.email_mode == "gmail":
+            return self._gmail_problem()
+        if self.email_mode != "resend":
+            return f"Unsupported TASKPILOT_EMAIL_MODE: {self.email_mode}"
+        if _is_placeholder(self.resend_api_key):
+            return "RESEND_API_KEY is not set in backend/.env."
+        if not str(self.resend_api_key).startswith("re_"):
+            return "RESEND_API_KEY does not look like a Resend API key (it should start with 're_')."
+        if _is_placeholder(self.resend_from_email):
+            return "RESEND_FROM_EMAIL is not set in backend/.env."
+        if "@" not in str(self.resend_from_email):
+            return "RESEND_FROM_EMAIL must be a sender address, e.g. TaskPilot <onboarding@resend.dev>."
+        return None
+
+    def _gmail_problem(self) -> Optional[str]:
+        user = (self.gmail_smtp_user or "").strip()
+        if _is_placeholder(user) or user.lower() == _GMAIL_USER_PLACEHOLDER:
+            return "GMAIL_SMTP_USER is not set in backend/.env (the Gmail address that sends the emails)."
+        if "@" not in user or " " in user:
+            return "GMAIL_SMTP_USER must be a full email address, e.g. taskpilot.sender@gmail.com."
+        if _is_placeholder(self.gmail_app_password):
+            return "GMAIL_APP_PASSWORD is not set in backend/.env."
+        if len(self.gmail_app_password or "") != 16:
+            return (
+                "GMAIL_APP_PASSWORD must be the 16-character Google App Password "
+                "(not your normal Gmail password)."
+            )
+        if not self.gmail_smtp_host.strip():
+            return "GMAIL_SMTP_HOST is empty (use smtp.gmail.com)."
+        if self.gmail_smtp_port != 587:
+            return "GMAIL_SMTP_PORT must be 587 (TaskPilot connects with STARTTLS)."
+        return None
+
+    def resolve_sqlite_auth_path(self) -> str:
+        """Where the SQLite auth repository lives when DATABASE_URL is not set.
+
+        - TASKPILOT_AUTH_SQLITE_PATH, if set (":memory:" is allowed)
+        - automated tests (TASKPILOT_ENV=test): an in-memory database
+        - otherwise: default_auth_sqlite_path(), so accounts survive backend restarts
+        A file path inside the repository is refused, so account data can never be committed.
+        """
+        configured = (self.sqlite_auth_db_path or "").strip()
+        if configured == ":memory:":
+            return configured
+        if not configured:
+            if self.env == "test":
+                return ":memory:"
+            target = default_auth_sqlite_path()
+        else:
+            target = Path(configured).expanduser()
+        resolved = target.resolve()
+        if _is_inside(resolved, REPO_ROOT.resolve()):
+            raise RuntimeError(
+                "TASKPILOT_AUTH_SQLITE_PATH must point outside the TaskPilot repository "
+                "(account data must never be stored where it could be committed)."
+            )
+        return str(resolved)
 
     def validate_google_configured(self) -> None:
         if _is_placeholder(self.google_client_id) or _is_placeholder(self.google_client_secret):
@@ -180,7 +300,9 @@ def load_auth_settings() -> AuthSettings:
     """Builds AuthSettings from current process environment."""
     env = (os.getenv("TASKPILOT_ENV") or "development").strip().lower()
     runtime_mode = (os.getenv("TASKPILOT_RUNTIME_MODE") or "desktop").strip().lower()
-    email_mode = (os.getenv("TASKPILOT_EMAIL_MODE") or "mock").strip().lower()
+    # Real delivery is the default; "gmail" or "resend" select the provider and
+    # "mock" is accepted only together with TASKPILOT_ENV=test.
+    email_mode = (os.getenv("TASKPILOT_EMAIL_MODE") or "resend").strip().lower()
 
     otp_pepper = os.getenv("TASKPILOT_OTP_PEPPER")
     csrf_secret = os.getenv("TASKPILOT_CSRF_SECRET")
@@ -257,6 +379,10 @@ def load_auth_settings() -> AuthSettings:
         web_max_batch_bytes=int(os.getenv("WEB_MAX_BATCH_BYTES") or str(250 * 1024 * 1024)),
         test_ephemeral_secrets=ephemeral,
         trusted_proxy_hops=_parse_proxy_hops(os.getenv("TASKPILOT_TRUSTED_PROXY_HOPS")),
+        gmail_smtp_user=(os.getenv("GMAIL_SMTP_USER") or "").strip() or None,
+        gmail_app_password=_normalize_app_password(os.getenv("GMAIL_APP_PASSWORD")),
+        gmail_smtp_host=(os.getenv("GMAIL_SMTP_HOST") or "smtp.gmail.com").strip(),
+        gmail_smtp_port=_parse_port(os.getenv("GMAIL_SMTP_PORT"), 587),
     )
     return settings
 

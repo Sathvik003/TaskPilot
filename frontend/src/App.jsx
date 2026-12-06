@@ -8,6 +8,8 @@ import SettingsView from './components/workspace/SettingsView';
 import ProfileView from './components/workspace/ProfileView';
 import FileConverterView from './components/converter/FileConverterView';
 import CodeOptimizer from './components/CodeOptimizer';
+import { AuthProvider } from './context/AuthContext';
+import AuthGate from './components/auth/AuthGate';
 
 function WorkspaceRouter() {
   const { activeNav, organizerInitialTab } = useWorkspace();
@@ -44,11 +46,17 @@ function WorkspaceRouter() {
 }
 
 export default function App() {
+  // Phase 1C: the workspace mounts only after sign-in, so no organizer/converter
+  // requests run before authentication and signing out clears in-memory workspace state.
   return (
-    <WorkspaceProvider>
-      <IntroExperience>
-        <WorkspaceRouter />
-      </IntroExperience>
-    </WorkspaceProvider>
+    <AuthProvider>
+      <AuthGate>
+        <WorkspaceProvider>
+          <IntroExperience>
+            <WorkspaceRouter />
+          </IntroExperience>
+        </WorkspaceProvider>
+      </AuthGate>
+    </AuthProvider>
   );
 }
