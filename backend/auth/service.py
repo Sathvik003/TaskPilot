@@ -1,0 +1,943 @@
+"""
+TaskPilot Cloud Authentication Service
+--------------------------------------
+Orchestrates:
+- Email OTP Registration (with Terms/Privacy versioning & Welcome Email)
+- Passwordless Email OTP Login (anti-enumeration, rate limiting, attempt lockout)
+- Google OAuth/OIDC + Post-OAuth Onboarding Consent before account creation
+- Web Cookie Sessions + CSRF validation
+- Cloud-issued Desktop EdDSA JWTs + 72h Offline Lease + Refresh Rotation + Revocation
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from .config import AuthSettings
+from .crypto import (
+    EdDSAKeyManager,
+    compute_csrf_token,
+    decrypt_secret_blob,
+    encrypt_secret_blob,
+    generate_numeric_otp,
+    generate_opaque_token,
+    hash_opaque_token,
+    hash_otp,
+    pkce_s256_challenge,
+    utcnow,
+    verify_otp_hmac,
+    verify_pkce_s256,
+)
+from .db import AuthRepository, DuplicateAccountError
+from .email_service import EmailProvider
+from .google_oidc import (
+    GoogleOIDCVerifier,
+    GoogleOAuthError,
+    VerifiedGoogleClaims,
+    validate_desktop_loopback_redirect,
+)
+from .rate_limit import AuthRateLimiter
+from .schemas import (
+    DesktopAuthResponse,
+    PublicUserPreferences,
+    PublicUserProfile,
+    SessionSummary,
+    WebAuthResponse,
+)
+
+
+class AuthValidationError(ValueError):
+    """400-level input or consent validation error."""
+
+
+class AuthenticationFailedError(PermissionError):
+    """401/403 authentication or verification failure."""
+
+
+class AuthService:
+    def __init__(
+        self,
+        *,
+        settings: AuthSettings,
+        repo: AuthRepository,
+        email_provider: EmailProvider,
+        key_manager: EdDSAKeyManager,
+        google_verifier: GoogleOIDCVerifier,
+        now_fn: Callable[[], datetime] = utcnow,
+    ) -> None:
+        self.settings = settings
+        self.repo = repo
+        self.email_provider = email_provider
+        self.key_manager = key_manager
+        self.google_verifier = google_verifier
+        self.rate_limiter = AuthRateLimiter(repo, settings)
+        self._now = now_fn
+
+    def _to_public_user(self, row: Dict[str, Any]) -> PublicUserProfile:
+        return PublicUserProfile(
+            id=str(row["id"]),
+            email=str(row["email"]),
+            full_name=str(row["full_name"]),
+            phone_number=row.get("phone_number"),
+            avatar_url=row.get("avatar_url"),
+            bio=str(row.get("bio") or ""),
+            terms_version=str(row["terms_version"]),
+            privacy_version=str(row["privacy_version"]),
+            email_verified_at=row["email_verified_at"],
+            terms_accepted_at=row["terms_accepted_at"],
+            privacy_accepted_at=row["privacy_accepted_at"],
+        )
+
+    def _to_public_prefs(self, user_id: str) -> PublicUserPreferences:
+        row = self.repo.get_preferences(user_id)
+        if not row:
+            return PublicUserPreferences()
+        return PublicUserPreferences(
+            reduced_motion=bool(row.get("reduced_motion", False)),
+            default_nav=str(row.get("default_nav") or "dashboard"),
+            converter_shortcut=str(row.get("converter_shortcut") or "Ctrl+Shift+Space"),
+            sync_summary_enabled=bool(row.get("sync_summary_enabled", False)),
+        )
+
+    def _create_web_session_bundle(
+        self,
+        *,
+        user_row: Dict[str, Any],
+        device_label: Optional[str],
+        user_agent: Optional[str],
+        ip_address: Optional[str],
+        now: datetime,
+    ) -> Tuple[str, WebAuthResponse]:
+        session_id = str(uuid.uuid4())
+        raw_token = generate_opaque_token(32)
+        token_hash = hash_opaque_token(raw_token)
+        idle_exp = now + timedelta(seconds=self.settings.web_session_idle_seconds)
+        max_exp = now + timedelta(seconds=self.settings.web_session_max_seconds)
+        self.repo.create_session(
+            session_id=session_id,
+            user_id=str(user_row["id"]),
+            platform="web",
+            token_hash=token_hash,
+            device_label=device_label or "Web Browser",
+            user_agent=user_agent,
+            ip_address=ip_address,
+            idle_expires_at=idle_exp,
+            max_expires_at=max_exp,
+            now=now,
+        )
+        csrf_token = compute_csrf_token(self.settings.csrf_secret, session_id)
+        self.repo.log_audit_event(
+            user_id=str(user_row["id"]),
+            event_type="session_created",
+            platform="web",
+            ip_address=ip_address,
+            metadata={"session_id": session_id},
+            now=now,
+        )
+        return raw_token, WebAuthResponse(
+            user=self._to_public_user(user_row),
+            preferences=self._to_public_prefs(str(user_row["id"])),
+            csrf_token=csrf_token,
+            session_id=session_id,
+        )
+
+    def _create_desktop_session_bundle(
+        self,
+        *,
+        user_row: Dict[str, Any],
+        device_label: Optional[str],
+        user_agent: Optional[str],
+        ip_address: Optional[str],
+        now: datetime,
+    ) -> DesktopAuthResponse:
+        session_id = str(uuid.uuid4())
+        refresh_token = generate_opaque_token(36)
+        token_hash = hash_opaque_token(refresh_token)
+        idle_exp = now + timedelta(seconds=self.settings.desktop_refresh_ttl_seconds)
+        max_exp = now + timedelta(seconds=self.settings.desktop_refresh_ttl_seconds)
+        self.repo.create_session(
+            session_id=session_id,
+            user_id=str(user_row["id"]),
+            platform="desktop",
+            token_hash=token_hash,
+            device_label=device_label or "Windows Desktop",
+            user_agent=user_agent,
+            ip_address=ip_address,
+            idle_expires_at=idle_exp,
+            max_expires_at=max_exp,
+            now=now,
+        )
+        access_jwt = self.key_manager.issue_desktop_access_jwt(
+            user_id=str(user_row["id"]),
+            email=str(user_row["email"]),
+            session_id=session_id,
+            ttl_seconds=self.settings.desktop_access_ttl_seconds,
+        )
+        offline_lease = self.key_manager.issue_desktop_offline_lease(
+            user_id=str(user_row["id"]),
+            email=str(user_row["email"]),
+            session_id=session_id,
+            ttl_seconds=self.settings.desktop_offline_lease_ttl_seconds,
+        )
+        self.repo.log_audit_event(
+            user_id=str(user_row["id"]),
+            event_type="session_created",
+            platform="desktop",
+            ip_address=ip_address,
+            metadata={"session_id": session_id},
+            now=now,
+        )
+        return DesktopAuthResponse(
+            user=self._to_public_user(user_row),
+            preferences=self._to_public_prefs(str(user_row["id"])),
+            access_jwt=access_jwt,
+            desktop_offline_lease=offline_lease,
+            refresh_token=refresh_token,
+            access_expires_in_seconds=self.settings.desktop_access_ttl_seconds,
+            offline_lease_expires_in_seconds=self.settings.desktop_offline_lease_ttl_seconds,
+            session_id=session_id,
+        )
+
+    # ------------------------------------------------------------------
+    # Email OTP Registration & Passwordless Login
+    # ------------------------------------------------------------------
+
+    def start_registration(
+        self,
+        *,
+        full_name: str,
+        email: str,
+        phone_number: Optional[str],
+        accepted_terms: bool,
+        accepted_privacy: bool,
+        terms_version: Optional[str],
+        privacy_version: Optional[str],
+        ip_address: Optional[str],
+    ) -> str:
+        if not accepted_terms or not accepted_privacy:
+            raise AuthValidationError(
+                "You must accept both the Terms of Service and Privacy Policy to register."
+            )
+        t_ver = (terms_version or self.settings.current_terms_version).strip()
+        p_ver = (privacy_version or self.settings.current_privacy_version).strip()
+        if t_ver != self.settings.current_terms_version or p_ver != self.settings.current_privacy_version:
+            raise AuthValidationError("Accepted Terms/Privacy version does not match current policy version.")
+
+        now = self._now()
+        email_clean = email.strip()
+        email_norm = email_clean.lower()
+        self.rate_limiter.check_and_record_otp_request(
+            email_normalized=email_norm,
+            ip_address=ip_address,
+            now=now,
+        )
+
+        # Anti-enumeration: do not reveal if account already exists
+        existing = self.repo.get_user_by_email(email_norm)
+        if existing is not None:
+            self.repo.log_audit_event(
+                user_id=str(existing["id"]),
+                event_type="register_existing_email_suppressed",
+                platform="auth",
+                ip_address=ip_address,
+                metadata={},
+                now=now,
+            )
+            return "If eligible, a verification code has been sent to your email."
+
+        challenge_id = str(uuid.uuid4())
+        salt = generate_opaque_token(16)
+        otp_code = generate_numeric_otp(6)
+        otp_digest = hash_otp(self.settings.otp_pepper, challenge_id, salt, otp_code)
+        expires_at = now + timedelta(seconds=self.settings.otp_ttl_seconds)
+
+        self.repo.create_otp_challenge(
+            challenge_id=challenge_id,
+            email_normalized=email_norm,
+            purpose="register",
+            otp_hmac=otp_digest,
+            salt=salt,
+            pending_profile={
+                "email": email_clean,
+                "full_name": full_name.strip(),
+                "phone_number": phone_number,
+                "terms_version": t_ver,
+                "privacy_version": p_ver,
+            },
+            max_attempts=self.settings.otp_max_attempts,
+            expires_at=expires_at,
+            request_ip=ip_address,
+            now=now,
+        )
+        self.email_provider.send_otp_email(
+            to_email=email_clean,
+            full_name=full_name.strip(),
+            otp_code=otp_code,
+            purpose="register",
+            ttl_minutes=max(1, self.settings.otp_ttl_seconds // 60),
+        )
+        self.repo.log_audit_event(
+            user_id=None,
+            event_type="otp_requested",
+            platform="auth",
+            ip_address=ip_address,
+            metadata={"purpose": "register"},
+            now=now,
+        )
+        return "If eligible, a verification code has been sent to your email."
+
+    def request_login_otp(self, *, email: str, ip_address: Optional[str]) -> str:
+        now = self._now()
+        email_clean = email.strip()
+        email_norm = email_clean.lower()
+        self.rate_limiter.check_and_record_otp_request(
+            email_normalized=email_norm,
+            ip_address=ip_address,
+            now=now,
+        )
+
+        user = self.repo.get_user_by_email(email_norm)
+        if user is None or user.get("status") != "active":
+            self.repo.log_audit_event(
+                user_id=None,
+                event_type="otp_login_unknown_or_inactive",
+                platform="auth",
+                ip_address=ip_address,
+                metadata={},
+                now=now,
+            )
+            return "If an account exists for this email, a verification code has been sent."
+
+        challenge_id = str(uuid.uuid4())
+        salt = generate_opaque_token(16)
+        otp_code = generate_numeric_otp(6)
+        otp_digest = hash_otp(self.settings.otp_pepper, challenge_id, salt, otp_code)
+        expires_at = now + timedelta(seconds=self.settings.otp_ttl_seconds)
+
+        self.repo.create_otp_challenge(
+            challenge_id=challenge_id,
+            email_normalized=email_norm,
+            purpose="login",
+            otp_hmac=otp_digest,
+            salt=salt,
+            pending_profile=None,
+            max_attempts=self.settings.otp_max_attempts,
+            expires_at=expires_at,
+            request_ip=ip_address,
+            now=now,
+        )
+        self.email_provider.send_otp_email(
+            to_email=str(user["email"]),
+            full_name=str(user["full_name"]),
+            otp_code=otp_code,
+            purpose="login",
+            ttl_minutes=max(1, self.settings.otp_ttl_seconds // 60),
+        )
+        self.repo.log_audit_event(
+            user_id=str(user["id"]),
+            event_type="otp_requested",
+            platform="auth",
+            ip_address=ip_address,
+            metadata={"purpose": "login"},
+            now=now,
+        )
+        return "If an account exists for this email, a verification code has been sent."
+
+    def _verify_otp_identity(
+        self,
+        *,
+        email: str,
+        otp: str,
+        purpose: str,
+        ip_address: Optional[str],
+    ) -> Dict[str, Any]:
+        now = self._now()
+        email_norm = email.strip().lower()
+
+        result = self.repo.verify_and_consume_otp(
+            email_normalized=email_norm,
+            purpose=purpose,
+            now=now,
+            verify_fn=lambda cid, salt, expected: verify_otp_hmac(
+                self.settings.otp_pepper, cid, salt, otp, expected
+            ),
+        )
+        status_val = result["status"]
+        if status_val == "missing":
+            raise AuthenticationFailedError("Invalid or expired verification code.")
+        if status_val == "expired":
+            raise AuthenticationFailedError("Verification code has expired. Please request a new one.")
+        if status_val == "locked":
+            self.repo.log_audit_event(
+                user_id=None,
+                event_type="otp_locked",
+                platform="auth",
+                ip_address=ip_address,
+                metadata={"purpose": purpose},
+                now=now,
+            )
+            raise AuthenticationFailedError("Too many failed attempts. Please request a new verification code.")
+        if status_val != "ok":
+            self.repo.log_audit_event(
+                user_id=None,
+                event_type="otp_failed",
+                platform="auth",
+                ip_address=ip_address,
+                metadata={"purpose": purpose},
+                now=now,
+            )
+            raise AuthenticationFailedError("Invalid verification code.")
+
+        if purpose == "register":
+            pending = result.get("pending_profile") or {}
+            try:
+                user_row = self.repo.create_user_with_identity(
+                    email=str(pending.get("email") or email.strip()),
+                    email_normalized=email_norm,
+                    full_name=str(pending.get("full_name") or email_norm.split("@", 1)[0]),
+                    phone_number=pending.get("phone_number"),
+                    avatar_url=None,
+                    terms_version=str(pending.get("terms_version") or self.settings.current_terms_version),
+                    privacy_version=str(pending.get("privacy_version") or self.settings.current_privacy_version),
+                    provider="email_otp",
+                    provider_subject=email_norm,
+                    email_verified=True,
+                    now=now,
+                )
+            except DuplicateAccountError as exc:
+                raise AuthenticationFailedError("Account already exists. Please sign in.") from exc
+
+            self.repo.log_audit_event(
+                user_id=str(user_row["id"]),
+                event_type="user_registered",
+                platform="auth",
+                ip_address=ip_address,
+                metadata={
+                    "provider": "email_otp",
+                    "terms_version": user_row["terms_version"],
+                    "privacy_version": user_row["privacy_version"],
+                },
+                now=now,
+            )
+            try:
+                self.email_provider.send_welcome_email(
+                    to_email=str(user_row["email"]),
+                    full_name=str(user_row["full_name"]),
+                )
+            except Exception:
+                # Account creation succeeds even if non-critical welcome mail fails
+                pass
+            return user_row
+
+        # purpose == 'login'
+        user_row = self.repo.get_user_by_email(email_norm)
+        if not user_row or user_row.get("status") != "active":
+            raise AuthenticationFailedError("Account is unavailable or suspended.")
+        self.repo.upsert_identity_link(
+            user_id=str(user_row["id"]),
+            provider="email_otp",
+            provider_subject=email_norm,
+            provider_email=email_norm,
+            email_verified=True,
+            now=now,
+        )
+        self.repo.log_audit_event(
+            user_id=str(user_row["id"]),
+            event_type="otp_verified",
+            platform="auth",
+            ip_address=ip_address,
+            metadata={"purpose": "login"},
+            now=now,
+        )
+        return user_row
+
+    def verify_otp_for_web(
+        self,
+        *,
+        email: str,
+        otp: str,
+        purpose: str,
+        device_label: Optional[str],
+        user_agent: Optional[str],
+        ip_address: Optional[str],
+    ) -> Tuple[str, WebAuthResponse]:
+        user_row = self._verify_otp_identity(email=email, otp=otp, purpose=purpose, ip_address=ip_address)
+        return self._create_web_session_bundle(
+            user_row=user_row,
+            device_label=device_label,
+            user_agent=user_agent,
+            ip_address=ip_address,
+            now=self._now(),
+        )
+
+    def verify_otp_for_desktop(
+        self,
+        *,
+        email: str,
+        otp: str,
+        purpose: str,
+        device_label: Optional[str],
+        user_agent: Optional[str],
+        ip_address: Optional[str],
+    ) -> DesktopAuthResponse:
+        user_row = self._verify_otp_identity(email=email, otp=otp, purpose=purpose, ip_address=ip_address)
+        return self._create_desktop_session_bundle(
+            user_row=user_row,
+            device_label=device_label,
+            user_agent=user_agent,
+            ip_address=ip_address,
+            now=self._now(),
+        )
+
+    # ------------------------------------------------------------------
+    # Google OAuth / OIDC + Post-OAuth Onboarding Consent
+    # ------------------------------------------------------------------
+
+    def start_google_oauth(
+        self,
+        *,
+        platform: str,
+        desktop_redirect_uri: Optional[str] = None,
+        desktop_code_challenge: Optional[str] = None,
+    ) -> Tuple[str, str]:
+        if platform not in ("web", "desktop"):
+            raise AuthValidationError("Platform must be 'web' or 'desktop'.")
+
+        validated_redirect: Optional[str] = None
+        if platform == "desktop":
+            validated_redirect = validate_desktop_loopback_redirect(desktop_redirect_uri)
+            if not desktop_code_challenge or len(desktop_code_challenge) < 43:
+                raise AuthValidationError("Valid PKCE code_challenge is required for desktop OAuth.")
+
+        now = self._now()
+        state = generate_opaque_token(24)
+        nonce = generate_opaque_token(24)
+        code_verifier = generate_opaque_token(48)
+        code_challenge = pkce_s256_challenge(code_verifier)
+        verifier_enc = encrypt_secret_blob(self.settings.oauth_state_secret, code_verifier)
+
+        self.repo.save_oauth_transaction(
+            state=state,
+            nonce=nonce,
+            code_verifier_enc=verifier_enc,
+            platform=platform,
+            desktop_redirect_uri=validated_redirect,
+            desktop_code_challenge=desktop_code_challenge,
+            expires_at=now + timedelta(seconds=self.settings.oauth_tx_ttl_seconds),
+            now=now,
+        )
+        auth_url = self.google_verifier.build_authorization_url(
+            state=state,
+            nonce=nonce,
+            code_challenge=code_challenge,
+        )
+        return state, auth_url
+
+    def handle_google_callback(
+        self,
+        *,
+        code: str,
+        state: str,
+        expected_web_state: Optional[str],
+        device_label: Optional[str],
+        user_agent: Optional[str],
+        ip_address: Optional[str],
+    ) -> Dict[str, Any]:
+        now = self._now()
+        tx = self.repo.consume_oauth_transaction(state=state, now=now)
+        if not tx:
+            raise AuthenticationFailedError("Invalid, expired, or already used OAuth state.")
+
+        platform = str(tx["platform"])
+        if platform == "web":
+            if not expected_web_state or expected_web_state != state:
+                raise AuthenticationFailedError("OAuth browser state cookie mismatch.")
+
+        code_verifier = decrypt_secret_blob(self.settings.oauth_state_secret, str(tx["code_verifier_enc"]))
+        claims: VerifiedGoogleClaims = self.google_verifier.exchange_and_verify(
+            code=code,
+            code_verifier=code_verifier,
+            expected_nonce=str(tx["nonce"]),
+        )
+
+        # Look up existing user by immutable Google subject first, then verified email
+        user_row = self.repo.get_user_by_identity("google", claims.sub)
+        if user_row is None:
+            user_row = self.repo.get_user_by_email(claims.email_normalized)
+            if user_row is not None:
+                if user_row.get("status") != "active":
+                    raise AuthenticationFailedError("Account is suspended or disabled.")
+                self.repo.upsert_identity_link(
+                    user_id=str(user_row["id"]),
+                    provider="google",
+                    provider_subject=claims.sub,
+                    provider_email=claims.email_normalized,
+                    email_verified=claims.email_verified,
+                    now=now,
+                )
+
+        if user_row is not None:
+            if user_row.get("status") != "active":
+                raise AuthenticationFailedError("Account is suspended or disabled.")
+            self.repo.log_audit_event(
+                user_id=str(user_row["id"]),
+                event_type="google_login",
+                platform=platform,
+                ip_address=ip_address,
+                metadata={},
+                now=now,
+            )
+            if platform == "web":
+                raw_cookie, web_resp = self._create_web_session_bundle(
+                    user_row=user_row,
+                    device_label=device_label,
+                    user_agent=user_agent,
+                    ip_address=ip_address,
+                    now=now,
+                )
+                return {
+                    "outcome": "web_authenticated",
+                    "session_cookie": raw_cookie,
+                    "response": web_resp,
+                }
+            # Desktop existing user -> issue 60s PKCE-bound desktop_auth_code
+            desktop_code = generate_opaque_token(32)
+            self.repo.create_desktop_auth_code(
+                code_hash=hash_opaque_token(desktop_code),
+                user_id=str(user_row["id"]),
+                code_challenge=str(tx["desktop_code_challenge"]),
+                expires_at=now + timedelta(seconds=self.settings.desktop_code_ttl_seconds),
+                now=now,
+            )
+            return {
+                "outcome": "desktop_code",
+                "code": desktop_code,
+                "redirect_uri": tx["desktop_redirect_uri"],
+                "state": state,
+            }
+
+        # Brand-new Google user -> DO NOT create users row yet; require post-OAuth onboarding consent
+        raw_onboarding = generate_opaque_token(32)
+        self.repo.create_onboarding_token(
+            token_hash=hash_opaque_token(raw_onboarding),
+            provider="google",
+            provider_subject=claims.sub,
+            email=claims.email,
+            email_normalized=claims.email_normalized,
+            full_name=claims.full_name,
+            avatar_url=claims.avatar_url,
+            email_verified=True,
+            platform=platform,
+            desktop_code_challenge=tx.get("desktop_code_challenge"),
+            desktop_redirect_uri=tx.get("desktop_redirect_uri"),
+            expires_at=now + timedelta(seconds=self.settings.onboarding_token_ttl_seconds),
+            now=now,
+        )
+        self.repo.log_audit_event(
+            user_id=None,
+            event_type="google_onboarding_started",
+            platform=platform,
+            ip_address=ip_address,
+            metadata={},
+            now=now,
+        )
+        return {
+            "outcome": "onboarding_required",
+            "platform": platform,
+            "onboarding_token": raw_onboarding,
+            "email": claims.email,
+            "full_name": claims.full_name,
+            "state": state,
+            "redirect_uri": tx.get("desktop_redirect_uri"),
+        }
+
+    def complete_google_registration(
+        self,
+        *,
+        onboarding_token: str,
+        accepted_terms: bool,
+        accepted_privacy: bool,
+        terms_version: Optional[str],
+        privacy_version: Optional[str],
+        phone_number: Optional[str],
+        device_label: Optional[str],
+        user_agent: Optional[str],
+        ip_address: Optional[str],
+    ) -> Dict[str, Any]:
+        if not accepted_terms or not accepted_privacy:
+            raise AuthValidationError(
+                "You must accept both the Terms of Service and Privacy Policy to complete registration."
+            )
+        t_ver = (terms_version or self.settings.current_terms_version).strip()
+        p_ver = (privacy_version or self.settings.current_privacy_version).strip()
+        if t_ver != self.settings.current_terms_version or p_ver != self.settings.current_privacy_version:
+            raise AuthValidationError("Accepted Terms/Privacy version does not match current policy version.")
+
+        now = self._now()
+        pending = self.repo.consume_onboarding_token(
+            token_hash=hash_opaque_token(onboarding_token),
+            now=now,
+        )
+        if not pending:
+            raise AuthenticationFailedError("Onboarding token is invalid or has expired.")
+
+        try:
+            user_row = self.repo.create_user_with_identity(
+                email=str(pending["email"]),
+                email_normalized=str(pending["email_normalized"]),
+                full_name=str(pending["full_name"]),
+                phone_number=phone_number,
+                avatar_url=pending.get("avatar_url"),
+                terms_version=t_ver,
+                privacy_version=p_ver,
+                provider="google",
+                provider_subject=str(pending["provider_subject"]),
+                email_verified=bool(pending["email_verified"]),
+                now=now,
+            )
+        except DuplicateAccountError as exc:
+            raise AuthenticationFailedError("An account already exists for this identity or email.") from exc
+
+        platform = str(pending["platform"])
+        self.repo.log_audit_event(
+            user_id=str(user_row["id"]),
+            event_type="user_registered",
+            platform=platform,
+            ip_address=ip_address,
+            metadata={
+                "provider": "google",
+                "terms_version": t_ver,
+                "privacy_version": p_ver,
+            },
+            now=now,
+        )
+        try:
+            self.email_provider.send_welcome_email(
+                to_email=str(user_row["email"]),
+                full_name=str(user_row["full_name"]),
+            )
+        except Exception:
+            pass
+
+        if platform == "web":
+            raw_cookie, web_resp = self._create_web_session_bundle(
+                user_row=user_row,
+                device_label=device_label,
+                user_agent=user_agent,
+                ip_address=ip_address,
+                now=now,
+            )
+            return {
+                "outcome": "web_authenticated",
+                "session_cookie": raw_cookie,
+                "response": web_resp,
+            }
+
+        desktop_code = generate_opaque_token(32)
+        self.repo.create_desktop_auth_code(
+            code_hash=hash_opaque_token(desktop_code),
+            user_id=str(user_row["id"]),
+            code_challenge=str(pending["desktop_code_challenge"]),
+            expires_at=now + timedelta(seconds=self.settings.desktop_code_ttl_seconds),
+            now=now,
+        )
+        return {
+            "outcome": "desktop_code",
+            "code": desktop_code,
+            "redirect_uri": pending.get("desktop_redirect_uri"),
+        }
+
+    # ------------------------------------------------------------------
+    # Desktop Token Exchange, Refresh Rotation, Web Session & Revocation
+    # ------------------------------------------------------------------
+
+    def exchange_desktop_auth_code(
+        self,
+        *,
+        code: str,
+        code_verifier: str,
+        device_label: Optional[str],
+        user_agent: Optional[str],
+        ip_address: Optional[str],
+    ) -> DesktopAuthResponse:
+        now = self._now()
+        code_row = self.repo.consume_desktop_auth_code(
+            code_hash=hash_opaque_token(code),
+            now=now,
+        )
+        if not code_row:
+            raise AuthenticationFailedError("Authorization code is invalid or expired.")
+        if not verify_pkce_s256(code_verifier, str(code_row["code_challenge"])):
+            raise AuthenticationFailedError("PKCE verification failed.")
+
+        user_row = self.repo.get_user_by_id(str(code_row["user_id"]))
+        if not user_row or user_row.get("status") != "active":
+            raise AuthenticationFailedError("Account is inactive or missing.")
+
+        return self._create_desktop_session_bundle(
+            user_row=user_row,
+            device_label=device_label,
+            user_agent=user_agent,
+            ip_address=ip_address,
+            now=now,
+        )
+
+    def refresh_desktop_session(
+        self,
+        *,
+        refresh_token: str,
+        ip_address: Optional[str],
+    ) -> DesktopAuthResponse:
+        now = self._now()
+        old_hash = hash_opaque_token(refresh_token)
+        sess = self.repo.get_session_by_token_hash(old_hash)
+        if not sess or sess.get("platform") != "desktop" or sess.get("revoked_at") is not None:
+            raise AuthenticationFailedError("Session is revoked or invalid.")
+        if sess["idle_expires_at"] <= now or sess["max_expires_at"] <= now:
+            raise AuthenticationFailedError("Session has expired. Please sign in again.")
+
+        user_row = self.repo.get_user_by_id(str(sess["user_id"]))
+        if not user_row or user_row.get("status") != "active":
+            raise AuthenticationFailedError("Account is suspended or unavailable.")
+
+        new_refresh = generate_opaque_token(36)
+        new_hash = hash_opaque_token(new_refresh)
+        new_idle = min(
+            now + timedelta(seconds=self.settings.desktop_refresh_ttl_seconds),
+            sess["max_expires_at"],
+        )
+        rotated = self.repo.rotate_session_token(
+            session_id=str(sess["id"]),
+            old_token_hash=old_hash,
+            new_token_hash=new_hash,
+            now=now,
+            new_idle_expires_at=new_idle,
+        )
+        if not rotated:
+            raise AuthenticationFailedError("Refresh token was already rotated or revoked.")
+
+        access_jwt = self.key_manager.issue_desktop_access_jwt(
+            user_id=str(user_row["id"]),
+            email=str(user_row["email"]),
+            session_id=str(sess["id"]),
+            ttl_seconds=self.settings.desktop_access_ttl_seconds,
+        )
+        offline_lease = self.key_manager.issue_desktop_offline_lease(
+            user_id=str(user_row["id"]),
+            email=str(user_row["email"]),
+            session_id=str(sess["id"]),
+            ttl_seconds=self.settings.desktop_offline_lease_ttl_seconds,
+        )
+        self.repo.log_audit_event(
+            user_id=str(user_row["id"]),
+            event_type="session_rotated",
+            platform="desktop",
+            ip_address=ip_address,
+            metadata={"session_id": str(sess["id"])},
+            now=now,
+        )
+        return DesktopAuthResponse(
+            user=self._to_public_user(user_row),
+            preferences=self._to_public_prefs(str(user_row["id"])),
+            access_jwt=access_jwt,
+            desktop_offline_lease=offline_lease,
+            refresh_token=new_refresh,
+            access_expires_in_seconds=self.settings.desktop_access_ttl_seconds,
+            offline_lease_expires_in_seconds=self.settings.desktop_offline_lease_ttl_seconds,
+            session_id=str(sess["id"]),
+        )
+
+    def authenticate_web_cookie(self, raw_session_token: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        now = self._now()
+        sess = self.repo.get_session_by_token_hash(hash_opaque_token(raw_session_token))
+        if not sess or sess.get("platform") != "web" or sess.get("revoked_at") is not None:
+            raise AuthenticationFailedError("Invalid or revoked session.")
+        if sess["idle_expires_at"] <= now or sess["max_expires_at"] <= now:
+            raise AuthenticationFailedError("Session expired.")
+
+        user_row = self.repo.get_user_by_id(str(sess["user_id"]))
+        if not user_row or user_row.get("status") != "active":
+            raise AuthenticationFailedError("Account unavailable.")
+
+        # Sliding idle renewal when > 50% of idle window elapsed
+        remaining = (sess["idle_expires_at"] - now).total_seconds()
+        if remaining < (self.settings.web_session_idle_seconds * 0.5):
+            new_idle = min(
+                now + timedelta(seconds=self.settings.web_session_idle_seconds),
+                sess["max_expires_at"],
+            )
+            self.repo.touch_session(session_id=str(sess["id"]), now=now, new_idle_expires_at=new_idle)
+        return user_row, sess
+
+    def authenticate_bearer_jwt(self, token: str) -> Tuple[Dict[str, Any], str]:
+        claims = self.key_manager.verify_jwt(token, audience="taskpilot-api")
+        user_row = self.repo.get_user_by_id(str(claims["sub"]))
+        if not user_row or user_row.get("status") != "active":
+            raise AuthenticationFailedError("Account unavailable.")
+        return user_row, str(claims["sid"])
+
+    def logout_session(self, *, session_id: str, user_id: str, platform: str, ip_address: Optional[str]) -> bool:
+        now = self._now()
+        revoked = self.repo.revoke_session(session_id=session_id, user_id=user_id, now=now)
+        if revoked:
+            self.repo.log_audit_event(
+                user_id=user_id,
+                event_type="session_revoked",
+                platform=platform,
+                ip_address=ip_address,
+                metadata={"session_id": session_id},
+                now=now,
+            )
+        return revoked
+
+    def logout_desktop_by_refresh(self, *, refresh_token: str, ip_address: Optional[str]) -> bool:
+        sess = self.repo.get_session_by_token_hash(hash_opaque_token(refresh_token))
+        if not sess or sess.get("platform") != "desktop":
+            return False
+        return self.logout_session(
+            session_id=str(sess["id"]),
+            user_id=str(sess["user_id"]),
+            platform="desktop",
+            ip_address=ip_address,
+        )
+
+    def logout_all_sessions(self, *, user_id: str, platform: str, ip_address: Optional[str]) -> int:
+        now = self._now()
+        count = self.repo.revoke_all_user_sessions(user_id=user_id, now=now)
+        self.repo.log_audit_event(
+            user_id=user_id,
+            event_type="logout_all",
+            platform=platform,
+            ip_address=ip_address,
+            metadata={"revoked_count": count},
+            now=now,
+        )
+        return count
+
+    def list_sessions(self, user_id: str) -> List[SessionSummary]:
+        now = self._now()
+        rows = self.repo.list_user_sessions(user_id)
+        out: List[SessionSummary] = []
+        for r in rows:
+            active = (
+                r.get("revoked_at") is None
+                and r["idle_expires_at"] > now
+                and r["max_expires_at"] > now
+            )
+            out.append(
+                SessionSummary(
+                    id=str(r["id"]),
+                    platform=str(r["platform"]),
+                    device_label=r.get("device_label"),
+                    created_at=r["created_at"],
+                    last_seen_at=r["last_seen_at"],
+                    idle_expires_at=r["idle_expires_at"],
+                    max_expires_at=r["max_expires_at"],
+                    revoked_at=r.get("revoked_at"),
+                    is_active=active,
+                )
+            )
+        return out
+

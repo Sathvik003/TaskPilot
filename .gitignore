@@ -1,0 +1,55 @@
+# ---------------------------------------------------------------
+# TaskPilot repository ignore rules
+# Never commit secrets, user data, databases, or backups.
+# ---------------------------------------------------------------
+
+# Secrets & environment files (keep only the placeholder template)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*.json
+client_secret*.json
+service-account*.json
+
+# Local databases (contain private file paths & history) and their journals
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Verified database backups (private user data; kept locally only)
+backend/backups/
+
+# Python
+backend/venv/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Node / frontend build output (frontend/.gitignore also covers these)
+node_modules/
+dist/
+dist-ssr/
+
+# Logs & temporary output
+*.log
+build_err.txt
+
+# Editor / OS / tooling
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+.claude/settings.local.json

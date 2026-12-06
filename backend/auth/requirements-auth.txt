@@ -1,0 +1,11 @@
+# Phase 1B Authentication & PostgreSQL Dependencies
+psycopg[binary]>=3.2,<4
+psycopg-pool>=3.2,<4
+PyJWT>=2.9,<3
+cryptography>=44.0
+google-auth>=2.35
+requests>=2.32
+python-dotenv>=1.0
+fastapi>=0.115
+pydantic>=2.10
+
