@@ -26,6 +26,7 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     setupFiles: ['./src/test/setup.js'],
-    include: ['src/**/*.test.{js,jsx}'],
+    // electron/** tests run in Node (each file sets `@vitest-environment node`)
+    include: ['src/**/*.test.{js,jsx}', 'electron/**/*.test.js'],
   },
 })

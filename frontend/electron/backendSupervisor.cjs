@@ -1,0 +1,415 @@
+'use strict';
+/**
+ * TaskPilot desktop backend supervisor (Phase 1D-1).
+ *
+ * Starts the existing FastAPI backend (through electron/python/run_backend.py) on
+ * 127.0.0.1, waits for it to be healthy, answers "is a job running?" and stops it
+ * gracefully. It never terminates a process it did not start: a port conflict is
+ * reported, never "fixed" by killing whatever owns the port.
+ */
+const { EventEmitter } = require('node:events');
+const childProcess = require('node:child_process');
+const fs = require('node:fs');
+const net = require('node:net');
+const readline = require('node:readline');
+
+const CONTROL_PREFIX = '@@TASKPILOT_CONTROL@@';
+const TASKPILOT_IDENTITY = 'TaskPilot backend is running!';
+const LOG_TAIL_LINES = 40;
+
+class BackendError extends Error {
+  constructor(code, message, details = {}) {
+    super(message);
+    this.name = 'BackendError';
+    this.code = code;
+    Object.assign(this, details);
+  }
+}
+
+/** Command used to launch the real backend. The port travels in the environment. */
+function createPythonBackendSpec(config, baseEnv = process.env) {
+  return {
+    command: config.python,
+    // -I: isolated mode (ignores PYTHONPATH/user site); -u: unbuffered output.
+    // No secrets and no --reload on the command line.
+    args: ['-I', '-u', config.runnerScript],
+    cwd: config.backendDir,
+    env: {
+      ...baseEnv,
+      PYTHONIOENCODING: 'utf-8',
+      TASKPILOT_BACKEND_PORT: String(config.port),
+    },
+  };
+}
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+class BackendSupervisor extends EventEmitter {
+  constructor({
+    spec,
+    host = '127.0.0.1',
+    port,
+    healthTimeoutMs = 90_000,
+    pollIntervalMs = 300,
+    statusTimeoutMs = 3_000,
+    logStream = null,
+    spawnFn = childProcess.spawn,
+    fetchFn = globalThis.fetch,
+    killTreeFn = null,
+  }) {
+    super();
+    if (host !== '127.0.0.1') throw new Error('The backend must bind to 127.0.0.1.');
+    this.spec = spec;
+    this.host = host;
+    this.port = port;
+    this.origin = `http://${host}:${port}`;
+    this.healthTimeoutMs = healthTimeoutMs;
+    this.pollIntervalMs = pollIntervalMs;
+    this.statusTimeoutMs = statusTimeoutMs;
+    this.logStream = logStream;
+    this.spawnFn = spawnFn;
+    this.fetchFn = fetchFn;
+    this.killTreeFn = killTreeFn || defaultKillTree;
+    this.child = null;
+    this.mode = 'stopped'; // stopped | starting | running | external | stopping
+    this.exitInfo = null;
+    this.stopping = false;
+    this.logTail = [];
+    this.pending = new Map();
+    this.requestSeq = 0;
+    this.lastControl = null;
+  }
+
+  /** True when this supervisor started the backend process (and may stop it). */
+  get owned() {
+    return Boolean(this.child) && this.exitInfo === null;
+  }
+
+  get pid() {
+    return this.child ? this.child.pid : null;
+  }
+
+  // ── Port check ───────────────────────────────────────────────────────
+  /** 'free' | 'taskpilot' (a TaskPilot backend already listens) | 'occupied' (another program). */
+  async checkPort() {
+    const listening = await new Promise((resolve) => {
+      const socket = net.connect({ host: this.host, port: this.port });
+      const done = (result) => {
+        socket.destroy();
+        resolve(result);
+      };
+      socket.setTimeout(1500, () => done(true)); // something accepted then stalled
+      socket.once('connect', () => done(true));
+      socket.once('error', (err) => done(err && err.code !== 'ECONNREFUSED'));
+    });
+    if (!listening) return 'free';
+    return (await this.identify()) ? 'taskpilot' : 'occupied';
+  }
+
+  async identify() {
+    try {
+      const body = await this.getJson('/', 2000);
+      return Boolean(body) && body.message === TASKPILOT_IDENTITY;
+    } catch {
+      return false;
+    }
+  }
+
+  async isHealthy(timeoutMs = 2000) {
+    try {
+      const health = await this.getJson('/health', timeoutMs);
+      return Boolean(health) && health.status === 'healthy';
+    } catch {
+      return false;
+    }
+  }
+
+  async getJson(path, timeoutMs) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await this.fetchFn(`${this.origin}${path}`, { signal: controller.signal, cache: 'no-store' });
+      if (!resp.ok) return null;
+      return await resp.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // ── Start ────────────────────────────────────────────────────────────
+  async start() {
+    if (this.mode !== 'stopped') throw new Error(`Backend is already ${this.mode}.`);
+    const { command, args, cwd, env } = this.spec;
+    if (!fs.existsSync(cwd)) {
+      throw new BackendError('BACKEND_DIR_NOT_FOUND', `The TaskPilot backend folder was not found: ${cwd}`);
+    }
+    if (!fs.existsSync(command)) {
+      throw new BackendError(
+        'PYTHON_NOT_FOUND',
+        `The backend Python environment was not found: ${command}. Create it in backend\\venv first.`,
+      );
+    }
+    const port = await this.checkPort();
+    if (port !== 'free') {
+      throw new BackendError(
+        'PORT_IN_USE',
+        port === 'taskpilot'
+          ? `A TaskPilot backend is already running on ${this.origin}.`
+          : `Port ${this.port} on 127.0.0.1 is already used by another program.`,
+        { portState: port },
+      );
+    }
+
+    this.mode = 'starting';
+    this.exitInfo = null;
+    this.stopping = false;
+    this.logTail = [];
+    const child = this.spawnFn(command, args, {
+      cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      shell: false,
+    });
+    this.child = child;
+    this.attachOutput(child);
+
+    const exited = new Promise((resolve) => {
+      child.once('exit', (code, signal) => {
+        this.exitInfo = { code, signal };
+        const wasRunning = this.mode === 'running';
+        this.mode = 'stopped';
+        for (const { reject, timer } of this.pending.values()) {
+          clearTimeout(timer);
+          reject(new BackendError('EXITED', 'The backend process exited.'));
+        }
+        this.pending.clear();
+        this.emit('exit', { code, signal, expected: this.stopping });
+        if (wasRunning && !this.stopping) this.emit('unexpected-exit', { code, signal, logTail: this.tail() });
+        resolve();
+      });
+      child.once('error', (err) => {
+        this.exitInfo = { code: null, signal: null, error: err };
+        this.mode = 'stopped';
+        resolve();
+      });
+    });
+
+    const deadline = Date.now() + this.healthTimeoutMs;
+    while (Date.now() < deadline) {
+      if (this.exitInfo) {
+        const tail = this.tail();
+        const portClash = /10048|address already in use|error while attempting to bind/i.test(tail);
+        throw new BackendError(
+          portClash ? 'PORT_IN_USE' : 'EXITED',
+          portClash
+            ? `Port ${this.port} on 127.0.0.1 became busy while the backend was starting.`
+            : `The backend stopped during startup (exit code ${this.exitInfo.code ?? 'unknown'}).`,
+          { logTail: tail, portState: portClash ? 'occupied' : undefined },
+        );
+      }
+      if ((await this.isHealthy(Math.min(2000, this.pollIntervalMs * 4))) && (await this.identify())) {
+        this.mode = 'running';
+        this.emit('healthy');
+        return { origin: this.origin, pid: child.pid };
+      }
+      await Promise.race([delay(this.pollIntervalMs), exited]);
+    }
+
+    // Never became healthy: it is our own process and is not serving requests, so no
+    // file operation can be running in it. Stop it so it does not linger.
+    this.stopping = true;
+    await this.killTreeFn(child.pid);
+    await Promise.race([exited, delay(5000)]);
+    throw new BackendError(
+      'TIMEOUT',
+      `The backend did not become healthy within ${Math.round(this.healthTimeoutMs / 1000)} seconds.`,
+      { logTail: this.tail() },
+    );
+  }
+
+  /** Use a TaskPilot backend that something else started. It is never stopped by us. */
+  async attachExternal() {
+    if (!(await this.isHealthy()) || !(await this.identify())) {
+      throw new BackendError('NOT_TASKPILOT', `No healthy TaskPilot backend answered on ${this.origin}.`);
+    }
+    this.mode = 'external';
+    return { origin: this.origin, external: true };
+  }
+
+  attachOutput(child) {
+    const onLine = (line, source) => {
+      if (source === 'stdout' && line.startsWith(CONTROL_PREFIX)) {
+        this.handleControl(line.slice(CONTROL_PREFIX.length).trim());
+        return;
+      }
+      this.logTail.push(line);
+      if (this.logTail.length > LOG_TAIL_LINES) this.logTail.shift();
+      if (this.logStream) this.logStream.write(`[${source}] ${line}\n`);
+    };
+    readline.createInterface({ input: child.stdout }).on('line', (l) => onLine(l, 'stdout'));
+    readline.createInterface({ input: child.stderr }).on('line', (l) => onLine(l, 'stderr'));
+    if (child.stdin) child.stdin.on('error', () => {}); // a closed pipe is reported via 'exit'
+  }
+
+  handleControl(raw) {
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    this.lastControl = msg;
+    this.emit('control', msg);
+    if (msg && msg.id && this.pending.has(msg.id)) {
+      const { resolve, timer } = this.pending.get(msg.id);
+      clearTimeout(timer);
+      this.pending.delete(msg.id);
+      resolve(msg);
+    }
+  }
+
+  sendControl(command, timeoutMs) {
+    if (!this.owned || !this.child.stdin || this.child.stdin.destroyed) {
+      return Promise.reject(new BackendError('NOT_RUNNING', 'The backend is not running.'));
+    }
+    const id = `r${++this.requestSeq}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new BackendError('NO_REPLY', `The backend did not answer "${command}" in time.`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.child.stdin.write(`${command} ${id}\n`);
+    });
+  }
+
+  // ── Activity & shutdown ──────────────────────────────────────────────
+  /**
+   * { confirmed, activeJobs, activeRequests, kinds, state, draining, running }.
+   * activeRequests counts state-changing HTTP requests from ANY client that the backend
+   * is still processing. confirmed=false means the backend could not tell us whether
+   * anything is running: callers must then treat shutdown safety as unverified.
+   */
+  async getActivity() {
+    if (!this.owned) {
+      return { confirmed: true, activeJobs: 0, activeRequests: 0, kinds: [], state: 'stopped', draining: false, running: false };
+    }
+    try {
+      const reply = await this.sendControl('status', this.statusTimeoutMs);
+      return { confirmed: true, ...parseActivity(reply), running: true };
+    } catch {
+      return { confirmed: false, activeJobs: null, activeRequests: null, kinds: [], state: 'unknown', draining: null, running: this.owned };
+    }
+  }
+
+  /**
+   * Asks the backend to drain and stop. From the acknowledgement on, it refuses new
+   * file-changing requests and exits only after every active request and job finished,
+   * so this may take a while. It NEVER force-kills, and if the request is not
+   * acknowledged nothing else is attempted (stdin stays open so status keeps working).
+   * Returns { exited, acknowledged, code }.
+   */
+  async requestShutdown({ timeoutMs = 20_000 } = {}) {
+    if (!this.owned) return { exited: true, acknowledged: true, code: this.exitInfo ? this.exitInfo.code : null };
+    this.stopping = true;
+    this.mode = 'stopping';
+    const child = this.child;
+    const exited = new Promise((resolve) => {
+      if (this.exitInfo) resolve();
+      else child.once('exit', () => resolve());
+    });
+    let acknowledged = false;
+    try {
+      const ack = await this.sendControl('shutdown', Math.min(timeoutMs, this.statusTimeoutMs));
+      acknowledged = ack && ack.type === 'shutdown_ack';
+    } catch {
+      acknowledged = false;
+    }
+    if (acknowledged) await Promise.race([exited, delay(timeoutMs)]);
+    return { exited: Boolean(this.exitInfo), acknowledged, code: this.exitInfo ? this.exitInfo.code : null };
+  }
+
+  /** Leaves the draining state (only possible before the HTTP server started stopping). */
+  async cancelShutdown() {
+    if (!this.owned) return false;
+    try {
+      const reply = await this.sendControl('cancel_shutdown', this.statusTimeoutMs);
+      // ok: draining was cancelled; state 'running': it never started draining.
+      if (reply && (reply.ok === true || reply.state === 'running')) {
+        this.stopping = false;
+        this.mode = 'running';
+        return true;
+      }
+    } catch {
+      /* not confirmed */
+    }
+    return false;
+  }
+
+  /** Waits for the backend process to exit (after requestShutdown). */
+  async waitForExit(timeoutMs) {
+    if (!this.child || this.exitInfo) return true;
+    await Promise.race([new Promise((r) => this.child.once('exit', r)), delay(timeoutMs)]);
+    return Boolean(this.exitInfo);
+  }
+
+  /**
+   * Last resort, only after the user explicitly confirmed it: terminates the process
+   * tree this supervisor started (by its own PID). Never touches other processes.
+   */
+  async forceKill() {
+    if (!this.owned) return false;
+    this.stopping = true;
+    await this.killTreeFn(this.child.pid);
+    return this.waitForExit(10_000);
+  }
+
+  tail() {
+    return this.logTail.join('\n');
+  }
+}
+
+const BACKEND_STATES = new Set(['running', 'draining', 'stopping']);
+
+/** Strictly validates a status/ack reply; throws when anything is missing or malformed. */
+function parseActivity(reply) {
+  const activeJobs = Number(reply && reply.active_jobs);
+  const activeRequests = Number(reply && reply.active_requests);
+  if (!Number.isInteger(activeJobs) || activeJobs < 0) throw new Error('bad status reply');
+  if (!Number.isInteger(activeRequests) || activeRequests < 0) throw new Error('bad status reply');
+  if (!BACKEND_STATES.has(reply.state)) throw new Error('bad status reply');
+  return {
+    activeJobs,
+    activeRequests,
+    kinds: Array.isArray(reply.kinds) ? reply.kinds.map(String) : [],
+    state: reply.state,
+    draining: reply.state !== 'running',
+  };
+}
+
+/** Terminates exactly the given PID and its children (the venv python launcher spawns one). */
+function defaultKillTree(pid) {
+  return new Promise((resolve) => {
+    if (!Number.isInteger(pid) || pid <= 0) return resolve(false);
+    if (process.platform === 'win32') {
+      childProcess.execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => resolve(true));
+    } else {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        /* already gone */
+      }
+      resolve(true);
+    }
+  });
+}
+
+module.exports = {
+  BackendError,
+  BackendSupervisor,
+  CONTROL_PREFIX,
+  TASKPILOT_IDENTITY,
+  createPythonBackendSpec,
+  parseActivity,
+};
