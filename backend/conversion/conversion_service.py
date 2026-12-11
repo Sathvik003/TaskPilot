@@ -28,6 +28,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from local_data.identity import current_local_user_id
+from local_data.migrations import CONVERSION, ensure_ownership_schema
 from organizer.utils import (
     format_size,
     has_alternate_data_stream,
@@ -214,6 +216,12 @@ def _get_conv_db(db_path: Optional[str] = None) -> sqlite3.Connection:
             "CREATE INDEX IF NOT EXISTS idx_conv_hist_date ON conversion_history(id DESC);"
         )
         conn.commit()
+        # Phase 2A: nullable user_id ownership (verified backup first when data exists).
+        try:
+            ensure_ownership_schema(conn, target, CONVERSION)
+        except Exception:
+            conn.close()
+            raise
     return conn
 
 
@@ -242,8 +250,9 @@ def _save_history_entry(
                 """
                 INSERT INTO conversion_history (
                     job_id, original_filename, original_path, source_format, target_format,
-                    converted_at, status, output_path, output_dir, error_message
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    converted_at, status, output_path, output_dir, error_message, user_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          (SELECT user_id FROM conversion_jobs WHERE job_id = ?))
                 """,
                 (
                     job_id,
@@ -256,6 +265,7 @@ def _save_history_entry(
                     output_path,
                     output_dir,
                     error_message,
+                    job_id,  # ownership is inherited from the conversion job
                 ),
             )
             conn.commit()
@@ -272,8 +282,9 @@ def _upsert_job_record(job: Dict[str, Any], db_path: Optional[str] = None) -> No
                 INSERT OR REPLACE INTO conversion_jobs (
                     job_id, status, target_format, destination_dir, total_files,
                     completed_count, failed_count, cancelled_count, progress_pct,
-                    phase_label, created_at, updated_at, items_json, error_message
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    phase_label, created_at, updated_at, items_json, error_message, user_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          COALESCE(?, (SELECT user_id FROM conversion_jobs WHERE job_id = ?)))
                 """,
                 (
                     job["job_id"],
@@ -290,6 +301,10 @@ def _upsert_job_record(job: Dict[str, Any], db_path: Optional[str] = None) -> No
                     job["updated_at"],
                     json.dumps(job["items"]),
                     job.get("error_message"),
+                    # Phase 2A: the owner captured when the job started (request thread).
+                    # Never clears an owner already stored (e.g. claimed while running).
+                    job.get("user_id"),
+                    job["job_id"],
                 ),
             )
             conn.commit()
@@ -2745,6 +2760,8 @@ def start_conversion_job(
         "warnings": [],
         "cancel_requested": False,
         "error_message": None,
+        # Phase 2A: signed-in desktop user of the starting request (None when signed out)
+        "user_id": current_local_user_id(),
     }
 
     with _JOB_LOCK:

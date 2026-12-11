@@ -31,6 +31,7 @@ const { AuthManager } = require('./auth/authManager.cjs');
 const { forwardAuthStatus, registerAuthIpc } = require('./auth/authIpc.cjs');
 const { createCloudClient } = require('./auth/cloudClient.cjs');
 const { createSecureStore } = require('./auth/secureStore.cjs');
+const { attachLocalApiIdentity } = require('./auth/localApiIdentity.cjs');
 
 app.setName('TaskPilot');
 app.enableSandbox();
@@ -379,6 +380,14 @@ function startAuth(isTrustedSender) {
     onRejected: (name) => log(`rejected IPC "${name}" from an untrusted sender`),
   });
   forwardAuthStatus({ manager: authManager, getMainWindow: () => mainWindow, rendererOrigin: config.rendererOrigin });
+  // Phase 2A: local records are owned by the signed-in user. The main process adds the
+  // credential to the window's requests to the local backend; the page never sees it.
+  attachLocalApiIdentity({
+    session: session.defaultSession,
+    backendOrigin: config.backendOrigin,
+    getMainWebContentsId: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : null),
+    getCredential: () => authManager.localApiCredential(),
+  });
   authManager.init().catch(() => log('auth: initialisation failed'));
 }
 

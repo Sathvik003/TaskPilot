@@ -15,6 +15,9 @@ import threading
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional, Set
 
+from local_data.identity import current_local_user_id
+from local_data.migrations import HISTORY, ensure_ownership_schema
+
 DEFAULT_DB_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "taskpilot_history.db"
@@ -22,6 +25,18 @@ DEFAULT_DB_PATH = os.path.join(
 
 _SCHEMA_LOCK = threading.Lock()
 _INITIALIZED_DBS: Set[str] = set()
+
+# Phase 2A ownership: a new session/job row belongs to the signed-in desktop user of the
+# request that creates it (None when signed out -> legacy/unclaimed). Pass `user_id`
+# explicitly to override. Ownership is set on INSERT only: upserts and updates never
+# change it, so a claimed or attributed record cannot be silently re-owned.
+_FROM_REQUEST: Any = object()
+
+
+def _owner(user_id: Any) -> Optional[str]:
+    if user_id is _FROM_REQUEST:
+        return current_local_user_id()
+    return str(user_id) if user_id else None
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -90,6 +105,13 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_execution_jobs_fingerprint ON execution_jobs(request_fingerprint);"
     )
     conn.commit()
+    # Phase 2A: nullable user_id ownership (verified backup first when data exists).
+    ensure_ownership_schema(conn, _connection_path(conn), HISTORY)
+
+
+def _connection_path(conn: sqlite3.Connection) -> Optional[str]:
+    row = conn.execute("PRAGMA database_list").fetchone()
+    return (row[2] or None) if row else None
 
 
 def get_db_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
@@ -113,7 +135,11 @@ def get_db_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
         pass
     if needs_schema:
         with _SCHEMA_LOCK:
-            _ensure_schema(conn)
+            try:
+                _ensure_schema(conn)
+            except Exception:
+                conn.close()  # never leak a handle (it would keep the file locked on Windows)
+                raise
             _INITIALIZED_DBS.add(db_key)
     return conn
 
@@ -139,6 +165,7 @@ def create_session(
     summary_json: Optional[str] = None,
     db_path: Optional[str] = None,
     conn: Optional[sqlite3.Connection] = None,
+    user_id: Any = _FROM_REQUEST,
 ) -> None:
     """
     Persists an organization session with status IN_PROGRESS before any filesystem
@@ -155,8 +182,8 @@ def create_session(
             INSERT INTO organization_sessions (
                 session_id, root_path, created_at, status,
                 total_requested, completed_count, skipped_count, failed_count,
-                rolled_back_count, summary_json
-            ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, ?)
+                rolled_back_count, summary_json, user_id
+            ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
                 status = excluded.status,
                 total_requested = excluded.total_requested;
@@ -168,6 +195,7 @@ def create_session(
                 status,
                 total_requested,
                 summary_json or "{}",
+                _owner(user_id),
             ),
         )
         conn.commit()
@@ -226,6 +254,7 @@ def save_session(
     failed_count: int,
     summary_json: Optional[str] = None,
     db_path: Optional[str] = None,
+    user_id: Any = _FROM_REQUEST,
 ) -> None:
     """Inserts or updates an organization session idempotently."""
     init_db(db_path)
@@ -237,8 +266,8 @@ def save_session(
             INSERT INTO organization_sessions (
                 session_id, root_path, created_at, status,
                 total_requested, completed_count, skipped_count, failed_count,
-                rolled_back_count, summary_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                rolled_back_count, summary_json, user_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
                 status = excluded.status,
                 completed_count = excluded.completed_count,
@@ -256,6 +285,7 @@ def save_session(
                 skipped_count,
                 failed_count,
                 summary_json or "{}",
+                _owner(user_id),
             ),
         )
         conn.commit()
@@ -541,8 +571,8 @@ def create_execution_job_record(
                 job_id, job_type, request_fingerprint, session_id, root_path,
                 status, phase, phase_label, total_requested,
                 completed_count, skipped_count, failed_count,
-                created_at, updated_at, payload_json, error_message
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                created_at, updated_at, payload_json, error_message, user_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             (
                 job_data["job_id"],
@@ -561,6 +591,7 @@ def create_execution_job_record(
                 now_iso,
                 job_data.get("payload_json"),
                 job_data.get("error_message"),
+                _owner(job_data.get("user_id", _FROM_REQUEST)),
             ),
         )
         conn.commit()

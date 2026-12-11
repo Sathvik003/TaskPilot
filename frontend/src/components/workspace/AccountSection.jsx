@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, CloudOff, Laptop, Loader2, LogOut, RefreshCw, Repeat, Shield, ShieldOff } from 'lucide-react';
 import { AUTH_REQUIRED, useAuth } from '../../context/authStore';
 import { formatRemaining } from '../../services/desktopAuthBridge';
+import LegacyHistoryClaim from './LegacyHistoryClaim';
 
 function formatDate(value) {
   if (!value) return '—';
@@ -112,6 +113,7 @@ export default function AccountSection({ authRequired = AUTH_REQUIRED }) {
   }
 
   return (
+    <>
     <div className="desk-card rounded-2xl p-6 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
@@ -274,6 +276,9 @@ export default function AccountSection({ authRequired = AUTH_REQUIRED }) {
         and stored only on this device (<span className="font-mono">taskpilot_user_profile</span>). Desktop file
         operations still run locally.
       </p>
-    </div>
+      </div>
+      {/* Phase 2A: explicit claim of pre-sign-in local history (desktop only, never automatic) */}
+      {isDesktop && <LegacyHistoryClaim email={user?.email} />}
+    </>
   );
 }

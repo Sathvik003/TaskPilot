@@ -202,6 +202,24 @@ class AuthManager {
     };
   }
 
+  /**
+   * Phase 2A: the credential the MAIN process attaches to the renderer's requests to the
+   * local backend, so new local records are owned by the signed-in user. Never sent over
+   * IPC and never part of getStatus(). Online: the in-memory access token while it is
+   * still valid. Offline (verified grace only): the offline lease. Otherwise null.
+   */
+  localApiCredential() {
+    if (!this.#record || this.#status.state !== 'authenticated') return null;
+    if (this.#status.mode === 'online' && this.#access && this.#access.expMs - this.#now() > 5_000) {
+      return this.#access.token;
+    }
+    if (this.#status.mode === 'offline' && this.#record.lease) {
+      const ev = evaluateOfflineGrace({ record: this.#record, nowMs: this.#now() });
+      return ev.allowed ? this.#record.lease : null;
+    }
+    return null;
+  }
+
   subscribe(fn) {
     this.#listeners.add(fn);
     return () => this.#listeners.delete(fn);

@@ -505,3 +505,78 @@ describe('logout and account switching', () => {
     expect(ctx.manager.getStatus().state).toBe('signed_out');
   });
 });
+
+describe('local API credential (Phase 2A)', () => {
+  function captureIssued(ctx) {
+    const issued = [];
+    for (const key of ['POST /desktop/otp/verify', 'POST /desktop/refresh']) {
+      const original = ctx.cloud.handlers[key];
+      ctx.cloud.handlers[key] = async (args) => {
+        const res = await original(args);
+        issued.push(res);
+        return res;
+      };
+    }
+    return issued;
+  }
+
+  it('is null when signed out', async () => {
+    const ctx = setup();
+    await ctx.manager.init();
+    expect(ctx.manager.localApiCredential()).toBeNull();
+  });
+
+  it('is the in-memory access token while online, and never appears in status updates', async () => {
+    const ctx = setup();
+    const issued = captureIssued(ctx);
+    await signInWithOtp(ctx);
+    const credential = ctx.manager.localApiCredential();
+    expect(credential).toBe(issued.at(-1).access_jwt);
+    expectNoSecrets([...ctx.statuses, ctx.manager.getStatus()], credential, ctx.store.record.lease);
+  });
+
+  it('is withheld once the access token is about to expire', async () => {
+    const ctx = setup();
+    await signInWithOtp(ctx);
+    ctx.cloud.handlers['POST /desktop/refresh'] = httpError(500, 'Internal error');
+    ctx.clock.now += 900 * 1000 - 1_000;
+    expect(ctx.manager.localApiCredential()).toBeNull();
+  });
+
+  it('is the verified offline lease in offline mode, and null when grace is over', async () => {
+    const first = setup();
+    await signInWithOtp(first);
+    const ctx = setup({ start: T0 + 10 * HOUR * 1000 });
+    ctx.store.record = first.store.record;
+    ctx.cloud.handlers['POST /desktop/refresh'] = networkDown;
+    ctx.cloud.handlers['GET /jwks'] = networkDown;
+    await ctx.manager.init();
+    expect(ctx.manager.getStatus().mode).toBe('offline');
+    expect(ctx.manager.localApiCredential()).toBe(first.store.record.lease);
+
+    ctx.clock.now += 63 * HOUR * 1000; // past the 72-hour lease
+    expect(ctx.manager.localApiCredential()).toBeNull();
+  });
+
+  it('is null in offline mode when the clock was moved backwards', async () => {
+    const first = setup();
+    await signInWithOtp(first);
+    const ctx = setup({ start: T0 + 5 * HOUR * 1000 });
+    ctx.store.record = first.store.record;
+    ctx.cloud.handlers['POST /desktop/refresh'] = networkDown;
+    ctx.cloud.handlers['GET /jwks'] = networkDown;
+    await ctx.manager.init();
+    ctx.clock.now += 60_000;
+    ctx.manager.tick();
+    ctx.clock.now -= 3 * HOUR * 1000;
+    expect(ctx.manager.localApiCredential()).toBeNull();
+  });
+
+  it('is null after logout', async () => {
+    const ctx = setup();
+    await signInWithOtp(ctx);
+    expect(ctx.manager.localApiCredential()).toEqual(expect.any(String));
+    await ctx.manager.logout();
+    expect(ctx.manager.localApiCredential()).toBeNull();
+  });
+});

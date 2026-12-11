@@ -8,6 +8,8 @@ from organizer.router import router as organizer_router
 from conversion.conversion_routes import router as conversion_router
 from auth.config import load_auth_settings
 from auth.routes import router as auth_router
+from local_data.identity import LocalIdentityMiddleware
+from local_data.routes import router as local_data_router
 
 _AUTH_SETTINGS = load_auth_settings()
 
@@ -16,6 +18,11 @@ app = FastAPI(
     description="Backend API for TaskPilot AI Desktop Automation & Code Optimizer",
     version="1.0.0"
 )
+
+# Phase 2A: makes the signed-in desktop user (credential attached by the Electron main
+# process) available for record ownership. Attribution only: it never rejects a request.
+# Added first, so it runs innermost (after host and CORS checks).
+app.add_middleware(LocalIdentityMiddleware)
 
 # Host header protection:
 # Reject DNS rebinding and host-header injection attacks by restricting Host headers
@@ -126,4 +133,7 @@ app.include_router(conversion_router)
 
 # Mount Cloud Authentication Router
 app.include_router(auth_router, prefix="/api/auth", tags=["Authentication"])
+
+# Phase 2A: explicit legacy local history claim (desktop)
+app.include_router(local_data_router)
 
