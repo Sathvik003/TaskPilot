@@ -13,8 +13,9 @@ import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
-from typing import List, Dict, Any, Optional, Set
+from typing import List, Dict, Any, Optional, Set, Tuple
 
+from local_data.authz import UNSCOPED, OwnerScope
 from local_data.identity import current_local_user_id
 from local_data.migrations import HISTORY, ensure_ownership_schema
 
@@ -368,21 +369,26 @@ def save_operation_records(
         conn.close()
 
 
-def get_sessions(limit: int = 20, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Returns recent organization sessions ordered by creation date descending."""
+def get_sessions(
+    limit: int = 20, db_path: Optional[str] = None, owner: OwnerScope = UNSCOPED
+) -> List[Dict[str, Any]]:
+    """Returns recent organization sessions ordered by creation date descending
+    (Phase 2B: only `owner`'s sessions when the scope is enforced)."""
     init_db(db_path)
     conn = get_db_connection(db_path)
+    clause, params = owner.sql("user_id")
     try:
         rows = conn.execute(
-            """
+            f"""
             SELECT session_id, root_path, created_at, status,
                    total_requested, completed_count, skipped_count,
                    failed_count, rolled_back_count, summary_json
             FROM organization_sessions
+            WHERE 1 = 1{clause}
             ORDER BY created_at DESC
             LIMIT ?;
             """,
-            (limit,),
+            (*params, limit),
         ).fetchall()
         result = []
         for r in rows:
@@ -442,6 +448,19 @@ def get_session(session_id: str, db_path: Optional[str] = None) -> Optional[Dict
             (session_id,),
         ).fetchone()
         return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def get_session_owner(session_id: str, db_path: Optional[str] = None) -> Tuple[bool, Optional[str]]:
+    """(exists, owner user_id) of a session. Phase 2B authorization checks use this."""
+    init_db(db_path)
+    conn = get_db_connection(db_path)
+    try:
+        row = conn.execute(
+            "SELECT user_id FROM organization_sessions WHERE session_id = ?;", (session_id,)
+        ).fetchone()
+        return (True, row["user_id"]) if row else (False, None)
     finally:
         conn.close()
 
@@ -660,23 +679,26 @@ def get_execution_job_record(job_id: str, db_path: Optional[str] = None) -> Opti
 def find_existing_job_by_fingerprint(
     request_fingerprint: str,
     db_path: Optional[str] = None,
+    owner: OwnerScope = UNSCOPED,
 ) -> Optional[Dict[str, Any]]:
     """
     Looks up an existing active or un-reverted job sharing `request_fingerprint`
     so duplicate submissions cannot execute the same batch twice unless rolled back.
+    Phase 2B: with an enforced scope only `owner`'s jobs are considered.
     """
     init_db(db_path)
     conn = get_db_connection(db_path)
+    clause, params = owner.sql("j.user_id")
     try:
         rows = conn.execute(
-            """
+            f"""
             SELECT j.*, s.status AS session_status
             FROM execution_jobs j
             LEFT JOIN organization_sessions s ON j.session_id = s.session_id
-            WHERE j.request_fingerprint = ?
+            WHERE j.request_fingerprint = ?{clause}
             ORDER BY j.created_at DESC;
             """,
-            (request_fingerprint,),
+            (request_fingerprint, *params),
         ).fetchall()
         for row in rows:
             d = dict(row)
@@ -689,14 +711,18 @@ def find_existing_job_by_fingerprint(
         conn.close()
 
 
-def list_execution_job_records(limit: int = 20, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Lists recent execution jobs ordered by creation timestamp descending."""
+def list_execution_job_records(
+    limit: int = 20, db_path: Optional[str] = None, owner: OwnerScope = UNSCOPED
+) -> List[Dict[str, Any]]:
+    """Lists recent execution jobs ordered by creation timestamp descending
+    (Phase 2B: only `owner`'s jobs when the scope is enforced)."""
     init_db(db_path)
     conn = get_db_connection(db_path)
+    clause, params = owner.sql("user_id")
     try:
         rows = conn.execute(
-            "SELECT * FROM execution_jobs ORDER BY created_at DESC LIMIT ?;",
-            (limit,),
+            f"SELECT * FROM execution_jobs WHERE 1 = 1{clause} ORDER BY created_at DESC LIMIT ?;",
+            (*params, limit),
         ).fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -809,21 +835,24 @@ def reconcile_session_from_records(
 def reconcile_stale_sessions(
     active_job_session_ids: Optional[Set[str]] = None,
     db_path: Optional[str] = None,
+    owner: OwnerScope = UNSCOPED,
 ) -> List[str]:
     """
     Reconciles stale IN_PROGRESS sessions and RUNNING execution_jobs whose workers
     are no longer running (e.g., after an OS restart). Never auto-resumes or auto-rolls back.
+    Phase 2B: with an enforced scope only `owner`'s sessions and jobs are touched.
     """
     active_ids = active_job_session_ids or set()
     init_db(db_path)
     conn = get_db_connection(db_path)
     reconciled_ids: List[str] = []
+    clause, params = owner.sql("user_id")
     try:
         stale_sessions = conn.execute(
-            "SELECT session_id FROM organization_sessions WHERE status = 'IN_PROGRESS';"
+            f"SELECT session_id FROM organization_sessions WHERE status = 'IN_PROGRESS'{clause};", params
         ).fetchall()
         stale_jobs = conn.execute(
-            "SELECT job_id, job_type, session_id FROM execution_jobs WHERE status = 'RUNNING';"
+            f"SELECT job_id, job_type, session_id FROM execution_jobs WHERE status = 'RUNNING'{clause};", params
         ).fetchall()
     finally:
         conn.close()

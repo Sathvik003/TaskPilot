@@ -28,6 +28,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from local_data.authz import UNSCOPED, OwnerScope
 from local_data.identity import current_local_user_id
 from local_data.migrations import CONVERSION, ensure_ownership_schema
 from organizer.utils import (
@@ -312,18 +313,23 @@ def _upsert_job_record(job: Dict[str, Any], db_path: Optional[str] = None) -> No
         conn.close()
 
 
-def list_conversion_history(limit: int = 50, db_path: Optional[str] = None) -> List[ConversionHistoryEntry]:
+def list_conversion_history(
+    limit: int = 50, db_path: Optional[str] = None, owner: OwnerScope = UNSCOPED
+) -> List[ConversionHistoryEntry]:
+    """Recent conversion history (Phase 2B: only `owner`'s entries when enforced)."""
     conn = _get_conv_db(db_path)
+    clause, params = owner.sql("user_id")
     try:
         rows = conn.execute(
-            """
+            f"""
             SELECT id, job_id, original_filename, original_path, source_format, target_format,
                    converted_at, status, output_path, output_dir, error_message
             FROM conversion_history
+            WHERE 1 = 1{clause}
             ORDER BY id DESC
             LIMIT ?
             """,
-            (max(1, min(limit, 200)),),
+            (*params, max(1, min(limit, 200))),
         ).fetchall()
         return [ConversionHistoryEntry(**dict(r)) for r in rows]
     finally:
@@ -2984,10 +2990,15 @@ def _update_merge_progress(job_state: Dict[str, Any], done_files: int) -> None:
         job_state["updated_at"] = datetime.now(timezone.utc).isoformat()
 
 
-def get_conversion_job_status(job_id: str, db_path: Optional[str] = None) -> ConversionJobStatusResponse:
+def get_conversion_job_status(
+    job_id: str, db_path: Optional[str] = None, owner: OwnerScope = UNSCOPED
+) -> ConversionJobStatusResponse:
+    """Phase 2B: a job of someone else is reported exactly like a missing one (KeyError)."""
     with _JOB_LOCK:
         job = _CONVERSION_JOBS.get(job_id)
         if job:
+            if not owner.allows(job.get("user_id")):
+                raise KeyError("Conversion job not found.")
             return _job_dict_to_response(job)
 
     conn = _get_conv_db(db_path)
@@ -2996,8 +3007,8 @@ def get_conversion_job_status(job_id: str, db_path: Optional[str] = None) -> Con
             "SELECT * FROM conversion_jobs WHERE job_id = ?",
             (job_id,),
         ).fetchone()
-        if not row:
-            raise KeyError(f"Conversion job '{job_id}' not found.")
+        if not row or not owner.allows(row["user_id"]):
+            raise KeyError("Conversion job not found.")
         items = [ConversionItemStatus(**it) for it in json.loads(row["items_json"] or "[]")]
         return ConversionJobStatusResponse(
             job_id=row["job_id"],
@@ -3019,11 +3030,11 @@ def get_conversion_job_status(job_id: str, db_path: Optional[str] = None) -> Con
         conn.close()
 
 
-def cancel_conversion_job(job_id: str) -> ConversionJobStatusResponse:
+def cancel_conversion_job(job_id: str, owner: OwnerScope = UNSCOPED) -> ConversionJobStatusResponse:
     with _JOB_LOCK:
         job = _CONVERSION_JOBS.get(job_id)
-        if not job:
-            raise KeyError(f"Active conversion job '{job_id}' not found.")
+        if not job or not owner.allows(job.get("user_id")):
+            raise KeyError("Active conversion job not found.")
         if job["status"] in ("QUEUED", "PROCESSING"):
             job["cancel_requested"] = True
             job["phase_label"] = "Cancelling after current file..."
@@ -3044,6 +3055,68 @@ def open_output_folder_safe(folder_or_file_path: str) -> str:
         os.startfile(os.path.normpath(target))
         return f"Opened '{os.path.normpath(target)}'."
     raise RuntimeError("Direct folder launch is supported on Windows desktop runtime.")
+
+
+def _norm_key(path: Optional[str]) -> Optional[str]:
+    if not path or not isinstance(path, str):
+        return None
+    try:
+        return os.path.normcase(os.path.abspath(str(Path(path.strip()).resolve())))
+    except Exception:
+        return None
+
+
+def owned_output_locations(owner: OwnerScope, db_path: Optional[str] = None) -> Tuple[Set[str], Set[str]]:
+    """Phase 2B: (output files, output folders) produced by `owner`'s conversions, as
+    normalized keys. Used to scope the path-based preview/file/save/open endpoints."""
+    files: Set[str] = set()
+    folders: Set[str] = set()
+
+    def add(output_path: Optional[str], output_dir: Optional[str]) -> None:
+        f = _norm_key(output_path)
+        if f:
+            files.add(f)
+            folders.add(os.path.dirname(f))
+        d = _norm_key(output_dir)
+        if d:
+            folders.add(d)
+
+    clause, params = owner.sql("user_id")
+    conn = _get_conv_db(db_path)
+    try:
+        for r in conn.execute(
+            f"SELECT output_path, output_dir FROM conversion_history WHERE output_path IS NOT NULL{clause}", params
+        ).fetchall():
+            add(r["output_path"], r["output_dir"])
+        for r in conn.execute(f"SELECT destination_dir, items_json FROM conversion_jobs WHERE 1 = 1{clause}", params).fetchall():
+            add(None, r["destination_dir"])
+            try:
+                for it in json.loads(r["items_json"] or "[]"):
+                    add(it.get("output_path"), None)
+            except (ValueError, AttributeError):
+                pass
+    finally:
+        conn.close()
+    with _JOB_LOCK:
+        for job in _CONVERSION_JOBS.values():
+            if not owner.allows(job.get("user_id")):
+                continue
+            add(None, job.get("destination_dir"))
+            for it in job.get("items") or []:
+                add(it.get("output_path") if isinstance(it, dict) else None, None)
+    return files, folders
+
+
+def is_owned_output(raw_path: str, owner: OwnerScope, *, folder_ok: bool = False, db_path: Optional[str] = None) -> bool:
+    """True when `raw_path` is an output of `owner`'s conversions (or, with folder_ok, one
+    of their output folders). Always True when the scope is not enforced."""
+    if not owner.enforced:
+        return True
+    key = _norm_key((raw_path or "").strip().strip('"').strip("'"))
+    if not key:
+        return False
+    files, folders = owned_output_locations(owner, db_path)
+    return key in files or (folder_ok and key in folders)
 
 
 def validate_existing_output_file(raw_path: str) -> str:

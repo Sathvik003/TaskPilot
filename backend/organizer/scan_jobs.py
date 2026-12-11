@@ -10,6 +10,9 @@ import time
 import uuid
 from typing import Dict, Any, Optional
 
+from local_data.authz import UNSCOPED, OwnerScope
+from local_data.identity import current_local_user_id
+
 from .scanner import validate_folder_path, scan_folder
 from .schemas import ScanJobStartResponse, ScanJobStatusResponse
 
@@ -53,6 +56,7 @@ def start_scan_job(
         _prune_old_jobs_locked()
         _SCAN_JOBS[job_id] = {
             "job_id": job_id,
+            "user_id": current_local_user_id(),  # Phase 2B: owner, captured in the request thread
             "folder_path": norm_path,
             "status": "RUNNING",
             "phase": "initializing",
@@ -134,11 +138,12 @@ def start_scan_job(
     )
 
 
-def get_scan_job_status(job_id: str) -> Optional[ScanJobStatusResponse]:
-    """Returns a thread-safe live progress snapshot for `job_id`, or None if unknown."""
+def get_scan_job_status(job_id: str, owner: OwnerScope = UNSCOPED) -> Optional[ScanJobStatusResponse]:
+    """Returns a thread-safe live progress snapshot for `job_id`, or None if unknown
+    (Phase 2B: also None when the job belongs to someone else)."""
     with _JOBS_LOCK:
         job = _SCAN_JOBS.get(job_id)
-        if not job:
+        if not job or not owner.allows(job.get("user_id")):
             return None
         elapsed = (
             job["finished_elapsed"]

@@ -13,6 +13,7 @@ from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import FileResponse
 
+from local_data.authz import current_scope, not_found
 from organizer.auth import verify_auth_token
 from organizer.dialog import pick_folder_native
 from .conversion_schemas import (
@@ -35,6 +36,7 @@ from .conversion_service import (
     get_conversion_capabilities,
     get_conversion_job_status,
     inspect_files_for_conversion,
+    is_owned_output,
     list_conversion_history,
     open_output_folder_safe,
     render_pdf_page_png_bytes,
@@ -44,6 +46,13 @@ from .conversion_service import (
 )
 
 router = APIRouter(prefix="/conversion", tags=["File Converter"])
+
+
+def _require_owned_output(path: str, *, folder_ok: bool = False) -> None:
+    """Phase 2B: path-based endpoints serve only outputs of the caller's own conversions
+    (when the desktop backend enforces isolation). Not-owned and missing look the same."""
+    if not is_owned_output(path, current_scope(), folder_ok=folder_ok):
+        raise not_found("Output file")
 
 
 def _pick_multiple_files_native() -> tuple[bool, List[str], str]:
@@ -214,7 +223,7 @@ def create_conversion_job(
 @router.get("/jobs/{job_id}", response_model=ConversionJobStatusResponse)
 def read_conversion_job(job_id: str):
     try:
-        return get_conversion_job_status(job_id)
+        return get_conversion_job_status(job_id, owner=current_scope())
     except KeyError as key_err:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(key_err))
     except Exception as exc:
@@ -230,7 +239,7 @@ def request_cancel_conversion_job(
     _token: str = Depends(verify_auth_token),
 ):
     try:
-        return cancel_conversion_job(job_id)
+        return cancel_conversion_job(job_id, owner=current_scope())
     except KeyError as key_err:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(key_err))
 
@@ -238,7 +247,7 @@ def request_cancel_conversion_job(
 @router.get("/history", response_model=List[ConversionHistoryEntry])
 def read_conversion_history(limit: int = 50):
     try:
-        return list_conversion_history(limit=limit)
+        return list_conversion_history(limit=limit, owner=current_scope())
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -251,6 +260,7 @@ def open_conversion_output_folder(
     request: OpenOutputFolderRequest,
     _token: str = Depends(verify_auth_token),
 ):
+    _require_owned_output(request.folder_or_file_path, folder_ok=True)
     try:
         msg = open_output_folder_safe(request.folder_or_file_path)
         return {"ok": True, "message": msg}
@@ -265,6 +275,7 @@ def open_conversion_output_folder(
 
 @router.get("/preview", response_model=ConversionPreviewResponse)
 def read_conversion_preview(path: str = Query(..., min_length=1)):
+    _require_owned_output(path)
     try:
         return generate_safe_output_preview(path)
     except ValueError as val_err:
@@ -281,6 +292,7 @@ def read_conversion_pdf_page(
     path: str = Query(..., min_length=1),
     page: int = Query(0, ge=0),
 ):
+    _require_owned_output(path)
     try:
         png_bytes = render_pdf_page_png_bytes(path, page_index=page)
         return Response(
@@ -307,6 +319,7 @@ def read_conversion_output_file(
     path: str = Query(..., min_length=1),
     download: bool = Query(False),
 ):
+    _require_owned_output(path)
     try:
         resolved = validate_existing_output_file(path)
     except FileNotFoundError as nf_err:
@@ -346,6 +359,7 @@ def save_conversion_output_as(
     request: SaveAsRequest,
     _token: str = Depends(verify_auth_token),
 ):
+    _require_owned_output(request.source_output_path)
     try:
         return save_converted_file_as(
             source_output_path=request.source_output_path,

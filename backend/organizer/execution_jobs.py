@@ -18,6 +18,8 @@ from datetime import datetime
 from typing import Dict, Any, List, Optional, Set
 
 from pathlib import Path
+from local_data.authz import UNSCOPED, OwnerScope, current_scope
+from local_data.identity import current_local_user_id
 from .execution import execute_organization_plan, execute_duplicate_review_plan
 from .rollback import rollback_session
 from .history import (
@@ -49,6 +51,10 @@ from .utils import (
 
 _EXEC_LOCK = threading.Lock()
 _EXEC_JOBS: Dict[str, Dict[str, Any]] = {}
+
+# Phase 2B: another account is already running this exact batch on these files. Running
+# it twice at once is refused, without revealing the other job.
+_BUSY_ELSEWHERE = "A matching operation on these files is already running. Try again when it finishes."
 
 
 def get_active_job_session_ids() -> Set[str]:
@@ -225,6 +231,7 @@ def start_normal_organization_job(
     recent_buffer_seconds: Optional[float] = None,
 ) -> ExecutionJobStartResponse:
     """Starts an idempotent background job executing ONLY approved category moves (ORGANIZE_MOVE)."""
+    scope = current_scope()
     target_dir = validate_folder_path(request.folder_path)
     norm_root = str(target_dir)
     moves = request.approved_moves or []
@@ -240,6 +247,8 @@ def start_normal_organization_job(
     with _EXEC_LOCK:
         for active in _EXEC_JOBS.values():
             if active["request_fingerprint"] == fingerprint and active["status"] == "RUNNING":
+                if not scope.allows(active.get("user_id")):
+                    raise ValueError(_BUSY_ELSEWHERE)
                 return ExecutionJobStartResponse(
                     job_id=active["job_id"],
                     job_type="NORMAL_ORGANIZATION",
@@ -250,7 +259,7 @@ def start_normal_organization_job(
                     message="This organization batch is already executing in the background.",
                 )
 
-    existing = find_existing_job_by_fingerprint(fingerprint, db_path=db_path)
+    existing = find_existing_job_by_fingerprint(fingerprint, db_path=db_path, owner=scope)
     if existing:
         return ExecutionJobStartResponse(
             job_id=existing["job_id"],
@@ -281,6 +290,7 @@ def start_normal_organization_job(
             "job_type": "NORMAL_ORGANIZATION",
             "request_fingerprint": fingerprint,
             "session_id": session_id,
+            "user_id": current_local_user_id(),
             "root_path": norm_root,
             "status": "RUNNING",
             "phase": "organizing",
@@ -297,6 +307,7 @@ def start_normal_organization_job(
             "job_type": "NORMAL_ORGANIZATION",
             "request_fingerprint": fingerprint,
             "session_id": session_id,
+            "user_id": current_local_user_id(),
             "folder_path": norm_root,
             "status": "RUNNING",
             "phase": "organizing",
@@ -381,6 +392,7 @@ def start_duplicate_review_job(
     desktop_dir_override: Optional[str] = None,
 ) -> ExecutionJobStartResponse:
     """Starts an idempotent background job moving duplicates to Desktop\\Duplicates."""
+    scope = current_scope()
     target_dir = validate_folder_path(request.folder_path)
     norm_root = str(target_dir)
     desktop_dir = resolve_windows_desktop_path(desktop_override=desktop_dir_override)
@@ -402,6 +414,8 @@ def start_duplicate_review_job(
     with _EXEC_LOCK:
         for active in _EXEC_JOBS.values():
             if active["request_fingerprint"] == fingerprint and active["status"] == "RUNNING":
+                if not scope.allows(active.get("user_id")):
+                    raise ValueError(_BUSY_ELSEWHERE)
                 return ExecutionJobStartResponse(
                     job_id=active["job_id"],
                     job_type="DUPLICATE_REVIEW",
@@ -412,7 +426,7 @@ def start_duplicate_review_job(
                     message="Duplicate review move is already executing in the background.",
                 )
 
-    existing = find_existing_job_by_fingerprint(fingerprint, db_path=db_path)
+    existing = find_existing_job_by_fingerprint(fingerprint, db_path=db_path, owner=scope)
     if existing:
         return ExecutionJobStartResponse(
             job_id=existing["job_id"],
@@ -450,6 +464,7 @@ def start_duplicate_review_job(
             "job_type": "DUPLICATE_REVIEW",
             "request_fingerprint": fingerprint,
             "session_id": session_id,
+            "user_id": current_local_user_id(),
             "root_path": norm_root,
             "status": "RUNNING",
             "phase": "reviewing_duplicates",
@@ -466,6 +481,7 @@ def start_duplicate_review_job(
             "job_type": "DUPLICATE_REVIEW",
             "request_fingerprint": fingerprint,
             "session_id": session_id,
+            "user_id": current_local_user_id(),
             "folder_path": norm_root,
             "status": "RUNNING",
             "phase": "reviewing_duplicates",
@@ -553,6 +569,7 @@ def start_rollback_job(
         raise ValueError("Session ID is required for rollback.")
 
     session_id = request.session_id.strip()
+    scope = current_scope()
     sess = get_session(session_id, db_path=db_path)
     if not sess:
         raise ValueError(f"Organization session '{session_id}' not found.")
@@ -595,9 +612,9 @@ def start_rollback_job(
                     message="Rollback for this session is already running in the background.",
                 )
 
-    existing = find_existing_job_by_fingerprint(fingerprint, db_path=db_path)
+    existing = find_existing_job_by_fingerprint(fingerprint, db_path=db_path, owner=scope)
     if existing and existing.get("status") == "RUNNING":
-        reconcile_stale_sessions(active_job_session_ids=get_active_job_session_ids(), db_path=db_path)
+        reconcile_stale_sessions(active_job_session_ids=get_active_job_session_ids(), db_path=db_path, owner=scope)
         refreshed = get_execution_job_record(existing["job_id"], db_path=db_path)
         if refreshed and refreshed["status"] == "RUNNING":
             return ExecutionJobStartResponse(
@@ -624,6 +641,7 @@ def start_rollback_job(
             "job_type": "ROLLBACK",
             "request_fingerprint": fingerprint,
             "session_id": session_id,
+            "user_id": current_local_user_id(),
             "root_path": norm_root,
             "status": "RUNNING",
             "phase": "rolling_back",
@@ -643,6 +661,7 @@ def start_rollback_job(
             "job_type": "ROLLBACK",
             "request_fingerprint": fingerprint,
             "session_id": session_id,
+            "user_id": current_local_user_id(),
             "folder_path": norm_root,
             "status": "RUNNING",
             "phase": "rolling_back",
@@ -779,6 +798,7 @@ def resume_execution_job(
                 "job_type": "ROLLBACK",
                 "request_fingerprint": job_row["request_fingerprint"],
                 "session_id": session_id,
+                "user_id": job_row.get("user_id"),
                 "folder_path": job_row["root_path"],
                 "status": "RUNNING",
                 "phase": "resuming_rollback",
@@ -905,6 +925,7 @@ def resume_execution_job(
             "job_type": job_row["job_type"],
             "request_fingerprint": job_row["request_fingerprint"],
             "session_id": session_id,
+            "user_id": job_row.get("user_id"),
             "folder_path": job_row["root_path"],
             "status": "RUNNING",
             "phase": "resuming",
@@ -1007,7 +1028,9 @@ def resume_execution_job(
     )
 
 
-def get_execution_job_status(job_id: str, db_path: Optional[str] = None) -> Optional[ExecutionJobStatusResponse]:
+def get_execution_job_status(
+    job_id: str, db_path: Optional[str] = None, owner: OwnerScope = UNSCOPED
+) -> Optional[ExecutionJobStatusResponse]:
     """
     Returns live progress for an active job or durable status from SQLite after a restart.
     Automatically detects and reconciles orphaned RUNNING jobs whose worker no longer exists.
@@ -1065,7 +1088,7 @@ def get_execution_job_status(job_id: str, db_path: Optional[str] = None) -> Opti
 
     # Orphaned RUNNING job after server restart -> reconcile cleanly without auto-resuming
     if row["status"] == "RUNNING":
-        reconcile_stale_sessions(active_job_session_ids=get_active_job_session_ids(), db_path=db_path)
+        reconcile_stale_sessions(active_job_session_ids=get_active_job_session_ids(), db_path=db_path, owner=owner)
         row = get_execution_job_record(job_id, db_path=db_path) or row
 
     if row["job_type"] == "ROLLBACK":
@@ -1109,13 +1132,15 @@ def get_execution_job_status(job_id: str, db_path: Optional[str] = None) -> Opti
     )
 
 
-def list_execution_jobs(limit: int = 20, db_path: Optional[str] = None) -> List[ExecutionJobStatusResponse]:
-    """Reconciles stale jobs and lists recent execution jobs."""
-    reconcile_stale_sessions(active_job_session_ids=get_active_job_session_ids(), db_path=db_path)
-    rows = list_execution_job_records(limit=limit, db_path=db_path)
+def list_execution_jobs(
+    limit: int = 20, db_path: Optional[str] = None, owner: OwnerScope = UNSCOPED
+) -> List[ExecutionJobStatusResponse]:
+    """Reconciles stale jobs and lists recent execution jobs (Phase 2B: `owner`'s only)."""
+    reconcile_stale_sessions(active_job_session_ids=get_active_job_session_ids(), db_path=db_path, owner=owner)
+    rows = list_execution_job_records(limit=limit, db_path=db_path, owner=owner)
     out: List[ExecutionJobStatusResponse] = []
     for r in rows:
-        st = get_execution_job_status(r["job_id"], db_path=db_path)
+        st = get_execution_job_status(r["job_id"], db_path=db_path, owner=owner)
         if st:
             out.append(st)
     return out

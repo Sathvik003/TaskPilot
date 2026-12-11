@@ -102,6 +102,13 @@ describe('createPythonBackendSpec', () => {
     expect(spec.env).toMatchObject({ PATH: 'x', TASKPILOT_BACKEND_PORT: '8123', PYTHONIOENCODING: 'utf-8' });
   });
 
+  it('always launches the backend with per-user isolation enforced (Phase 2B)', () => {
+    const config = { python: 'p', runnerScript: 'r', backendDir: 'b', port: 8123 };
+    expect(createPythonBackendSpec(config, {}).env.TASKPILOT_LOCAL_AUTHZ).toBe('enforce');
+    // An inherited value can never switch it off
+    expect(createPythonBackendSpec(config, { TASKPILOT_LOCAL_AUTHZ: 'off' }).env.TASKPILOT_LOCAL_AUTHZ).toBe('enforce');
+  });
+
   it('refuses any host other than 127.0.0.1', () => {
     expect(() => new BackendSupervisor({ spec: {}, host: '0.0.0.0', port: 8000 })).toThrow(/127\.0\.0\.1/);
   });

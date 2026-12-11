@@ -65,13 +65,38 @@ from .execution_jobs import (
 )
 from .rollback import rollback_session
 from .history import (
+    get_execution_job_record,
     get_sessions,
     get_session,
+    get_session_owner,
     get_session_records,
     reconcile_stale_sessions,
 )
+from local_data.authz import current_scope, not_found
 
 router = APIRouter()
+
+
+# ── Phase 2B: ownership guards ───────────────────────────────────────────────
+# When the desktop backend enforces isolation, a session or job that does not exist and
+# one that belongs to another user (or to nobody: unclaimed legacy data) get the same
+# 404. The owner comes only from the verified desktop identity, never from the request.
+def _require_owned_session(session_id: str) -> None:
+    scope = current_scope()
+    if not scope.enforced:
+        return
+    exists, owner = get_session_owner((session_id or "").strip())
+    if not exists or not scope.allows(owner):
+        raise not_found("Session")
+
+
+def _require_owned_execution_job(job_id: str) -> None:
+    scope = current_scope()
+    if not scope.enforced:
+        return
+    row = get_execution_job_record(job_id)
+    if not row or not scope.allows(row.get("user_id")):
+        raise not_found("Execution job")
 
 
 @router.get(
@@ -225,7 +250,7 @@ def create_scan_job(request: ScanRequest):
 )
 def read_scan_job_status(job_id: str):
     """Polls status and progress of a running or completed background scan job."""
-    status_resp = get_scan_job_status(job_id)
+    status_resp = get_scan_job_status(job_id, owner=current_scope())
     if not status_resp:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -585,7 +610,7 @@ def start_duplicate_review_execution_job(
 )
 def get_recent_execution_jobs(limit: int = 20):
     try:
-        return list_execution_jobs(limit=limit)
+        return list_execution_jobs(limit=limit, owner=current_scope())
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -599,7 +624,8 @@ def get_recent_execution_jobs(limit: int = 20):
     summary="Poll background execution job status and progress",
 )
 def poll_execution_job(job_id: str):
-    job_status = get_execution_job_status(job_id)
+    _require_owned_execution_job(job_id)
+    job_status = get_execution_job_status(job_id, owner=current_scope())
     if not job_status:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -618,6 +644,7 @@ def resume_execution_job_endpoint(
     job_id: str,
     _token: str = Depends(verify_auth_token),
 ):
+    _require_owned_execution_job(job_id)
     try:
         return resume_execution_job(job_id)
     except ValueError as val_err:
@@ -649,6 +676,7 @@ def preview_quarantine_recovery_endpoint(request: QuarantineRecoveryPreviewReque
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Session ID is required.",
         )
+    _require_owned_session(request.session_id)
 
     try:
         return preview_quarantine_recovery_plan(request.session_id)
@@ -684,6 +712,7 @@ def start_rollback_execution_job(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Session ID is required for rollback.",
         )
+    _require_owned_session(request.session_id)
 
     try:
         return start_rollback_job(request)
@@ -723,6 +752,7 @@ def rollback_session_endpoint(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Session ID is required for rollback.",
         )
+    _require_owned_session(request.session_id)
 
     try:
         return rollback_session(request)
@@ -754,8 +784,9 @@ def list_sessions(limit: int = 20):
     Retrieves recent organization sessions for audit and rollback.
     Automatically reconciles stale crashed IN_PROGRESS sessions safely.
     """
-    reconcile_stale_sessions(active_job_session_ids=get_active_job_session_ids())
-    sessions = get_sessions(limit=limit)
+    scope = current_scope()
+    reconcile_stale_sessions(active_job_session_ids=get_active_job_session_ids(), owner=scope)
+    sessions = get_sessions(limit=limit, owner=scope)
     return SessionHistoryResponse(sessions=sessions)
 
 
@@ -768,6 +799,7 @@ def get_session_info(session_id: str):
     """
     Retrieves detailed operation records for a specific session.
     """
+    _require_owned_session(session_id)
     session = get_session(session_id)
     if not session:
         raise HTTPException(

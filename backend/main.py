@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
@@ -8,6 +8,7 @@ from organizer.router import router as organizer_router
 from conversion.conversion_routes import router as conversion_router
 from auth.config import load_auth_settings
 from auth.routes import router as auth_router
+from local_data.authz import require_desktop_user
 from local_data.identity import LocalIdentityMiddleware
 from local_data.routes import router as local_data_router
 
@@ -20,7 +21,8 @@ app = FastAPI(
 )
 
 # Phase 2A: makes the signed-in desktop user (credential attached by the Electron main
-# process) available for record ownership. Attribution only: it never rejects a request.
+# process) available for record ownership. The middleware itself never rejects a request;
+# Phase 2B enforcement is the `require_desktop_user` router dependency below.
 # Added first, so it runs innermost (after host and CORS checks).
 app.add_middleware(LocalIdentityMiddleware)
 
@@ -125,11 +127,16 @@ def optimize_code(request: OptimizeRequest):
         )
 
 
+# Phase 2B: when the Electron-launched backend enforces per-user isolation
+# (TASKPILOT_LOCAL_AUTHZ=enforce), every organizer and converter endpoint except the
+# /organizer/auth-token bootstrap needs a verified desktop identity (401 otherwise).
+_DESKTOP_USER = [Depends(require_desktop_user)]
+
 # Mount File Organizer Router
-app.include_router(organizer_router, prefix="/organizer", tags=["File Organizer"])
+app.include_router(organizer_router, prefix="/organizer", tags=["File Organizer"], dependencies=_DESKTOP_USER)
 
 # Mount Isolated File Converter Router
-app.include_router(conversion_router)
+app.include_router(conversion_router, dependencies=_DESKTOP_USER)
 
 # Mount Cloud Authentication Router
 app.include_router(auth_router, prefix="/api/auth", tags=["Authentication"])

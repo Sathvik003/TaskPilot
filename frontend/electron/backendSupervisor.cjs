@@ -38,6 +38,9 @@ function createPythonBackendSpec(config, baseEnv = process.env) {
       ...baseEnv,
       PYTHONIOENCODING: 'utf-8',
       TASKPILOT_BACKEND_PORT: String(config.port),
+      // Phase 2B: the desktop backend always enforces per-user data isolation. Set after
+      // the inherited environment, so nothing inherited can switch it off.
+      TASKPILOT_LOCAL_AUTHZ: 'enforce',
     },
   };
 }
