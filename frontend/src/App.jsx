@@ -10,9 +10,41 @@ import FileConverterView from './components/converter/FileConverterView';
 import CodeOptimizer from './components/CodeOptimizer';
 import { AuthProvider } from './context/AuthContext';
 import AuthGate from './components/auth/AuthGate';
+import { useCloudMode } from './context/authStore';
+import CloudOrganizerView from './components/cloud/CloudOrganizerView';
+import CloudConverterView from './components/cloud/CloudConverterView';
+import CloudJobsView from './components/cloud/CloudJobsView';
+
+// Phase 3: in cloud runtime mode (web), file work uses uploaded files on the TaskPilot
+// server; the local organizer/converter views (which act on folders of this computer) are
+// not shown.
+function cloudView(activeNav, organizerInitialTab) {
+  switch (activeNav) {
+    case 'file-organizer':
+      return <CloudOrganizerView key="cloud-org" defaultTab={organizerInitialTab || 'preview'} />;
+    case 'duplicate-review':
+      return <CloudOrganizerView key="cloud-dups" defaultTab="duplicates" />;
+    case 'empty-section':
+      return <CloudOrganizerView key="cloud-empty" defaultTab="empty" />;
+    case 'file-converter':
+      return <CloudConverterView />;
+    case 'scan-history':
+      return <CloudJobsView key="cloud-history" mode="history" />;
+    case 'quarantine-recovery':
+      return <CloudJobsView key="cloud-recovery" mode="recovery" />;
+    default:
+      return null;
+  }
+}
 
 function WorkspaceRouter() {
   const { activeNav, organizerInitialTab } = useWorkspace();
+  const cloudMode = useCloudMode();
+
+  if (cloudMode) {
+    const view = cloudView(activeNav, organizerInitialTab);
+    if (view) return view;
+  }
 
   if (activeNav === 'file-organizer') {
     return <FileOrganizer key="org-preview" defaultTab={organizerInitialTab || 'preview'} />;

@@ -14,36 +14,65 @@ from local_data.routes import router as local_data_router
 
 _AUTH_SETTINGS = load_auth_settings()
 
-app = FastAPI(
-    title="TaskPilot API",
-    description="Backend API for TaskPilot AI Desktop Automation & Code Optimizer",
-    version="1.0.0"
-)
 
-# Phase 2A: makes the signed-in desktop user (credential attached by the Electron main
-# process) available for record ownership. The middleware itself never rejects a request;
-# Phase 2B enforcement is the `require_desktop_user` router dependency below.
-# Added first, so it runs innermost (after host and CORS checks).
-app.add_middleware(LocalIdentityMiddleware)
+def build_app(settings=_AUTH_SETTINGS) -> FastAPI:
+    """Phase 3: the route set depends on TASKPILOT_RUNTIME_MODE.
 
-# Host header protection:
-# Reject DNS rebinding and host-header injection attacks by restricting Host headers
-# strictly to local loopback addresses and development testing environments.
-app.add_middleware(
-    TrustedHostMiddleware,
-    allowed_hosts=list(_AUTH_SETTINGS.trusted_hosts),
-)
+    desktop (default): local organizer/converter/local-data routes, exactly as before.
+    cloud: authentication, /api/cloud (uploaded-file processing) and /api/optimize only;
+           no route can reach the server's own filesystem paths.
+    """
+    if settings.runtime_mode == "cloud":
+        return _build_cloud_app(settings)
+    return _build_desktop_app(settings)
 
-# Strict CORS configuration:
-# Restrict access strictly to allowlisted TaskPilot frontend origins.
-# Wildcard origins ('*') are strictly disallowed to prevent drive-by cross-origin filesystem access.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=list(_AUTH_SETTINGS.cors_allowed_origins),
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-TaskPilot-Token", "X-CSRF-Token", "Authorization"],
-)
+
+def _base_app(settings, **kwargs) -> FastAPI:
+    application = FastAPI(
+        title="TaskPilot API",
+        description="Backend API for TaskPilot AI Desktop Automation & Code Optimizer",
+        version="1.0.0",
+        **kwargs,
+    )
+    _add_security_middleware(application, settings)
+    application.get("/")(home)
+    application.get("/health")(health_check)
+    return application
+
+
+def _add_security_middleware(application: FastAPI, settings) -> None:
+    if settings.runtime_mode != "cloud":
+        _add_desktop_identity(application)
+    _add_host_and_cors(application, settings)
+
+
+def _add_desktop_identity(application: FastAPI) -> None:
+    # Phase 2A: makes the signed-in desktop user (credential attached by the Electron main
+    # process) available for record ownership. The middleware itself never rejects a request;
+    # Phase 2B enforcement is the `require_desktop_user` router dependency below.
+    # Added first, so it runs innermost (after host and CORS checks).
+    application.add_middleware(LocalIdentityMiddleware)
+
+
+def _add_host_and_cors(application: FastAPI, settings) -> None:
+    # Host header protection:
+    # Reject DNS rebinding and host-header injection attacks by restricting Host headers
+    # strictly to local loopback addresses and development testing environments.
+    application.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=list(settings.trusted_hosts),
+    )
+
+    # Strict CORS configuration:
+    # Restrict access strictly to allowlisted TaskPilot frontend origins.
+    # Wildcard origins ('*') are strictly disallowed to prevent drive-by cross-origin filesystem access.
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(settings.cors_allowed_origins),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-TaskPilot-Token", "X-CSRF-Token", "Authorization"],
+    )
 
 
 # Request structure for code optimization with validation
@@ -64,21 +93,18 @@ class OptimizeResponse(BaseModel):
     summary: str = Field(default="")
 
 
-@app.get("/")
 def home():
     return {
         "message": "TaskPilot backend is running!"
     }
 
 
-@app.get("/health")
 def health_check():
     return {
         "status": "healthy"
     }
 
 
-@app.post("/optimize", response_model=OptimizeResponse)
 def optimize_code(request: OptimizeRequest):
     # Validate that code is not empty or just whitespace
     if not request.code or not request.code.strip():
@@ -127,20 +153,51 @@ def optimize_code(request: OptimizeRequest):
         )
 
 
-# Phase 2B: when the Electron-launched backend enforces per-user isolation
-# (TASKPILOT_LOCAL_AUTHZ=enforce), every organizer and converter endpoint except the
-# /organizer/auth-token bootstrap needs a verified desktop identity (401 otherwise).
-_DESKTOP_USER = [Depends(require_desktop_user)]
+def _build_desktop_app(settings) -> FastAPI:
+    application = _base_app(settings)
+    application.post("/optimize", response_model=OptimizeResponse)(optimize_code)
 
-# Mount File Organizer Router
-app.include_router(organizer_router, prefix="/organizer", tags=["File Organizer"], dependencies=_DESKTOP_USER)
+    # Phase 2B: when the Electron-launched backend enforces per-user isolation
+    # (TASKPILOT_LOCAL_AUTHZ=enforce), every organizer and converter endpoint except the
+    # /organizer/auth-token bootstrap needs a verified desktop identity (401 otherwise).
+    desktop_user = [Depends(require_desktop_user)]
 
-# Mount Isolated File Converter Router
-app.include_router(conversion_router, dependencies=_DESKTOP_USER)
+    # Mount File Organizer Router
+    application.include_router(organizer_router, prefix="/organizer", tags=["File Organizer"], dependencies=desktop_user)
 
-# Mount Cloud Authentication Router
-app.include_router(auth_router, prefix="/api/auth", tags=["Authentication"])
+    # Mount Isolated File Converter Router
+    application.include_router(conversion_router, dependencies=desktop_user)
 
-# Phase 2A: explicit legacy local history claim (desktop)
-app.include_router(local_data_router)
+    # Mount Cloud Authentication Router
+    application.include_router(auth_router, prefix="/api/auth", tags=["Authentication"])
 
+    # Phase 2A: explicit legacy local history claim (desktop)
+    application.include_router(local_data_router)
+    return application
+
+
+def _build_cloud_app(settings) -> FastAPI:
+    from contextlib import asynccontextmanager
+
+    from auth.dependencies import require_csrf
+    from cloud import service as cloud_service
+    from cloud.routes import router as cloud_router
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        svc = cloud_service.get_cloud_service()  # migrations, startup sweep, periodic sweeper
+        try:
+            yield
+        finally:
+            svc.stop()
+
+    application = _base_app(settings, lifespan=lifespan)
+    # The optimizer only transforms submitted text; in cloud mode it needs a signed-in web session.
+    application.post("/api/optimize", response_model=OptimizeResponse,
+                     dependencies=[Depends(require_csrf)])(optimize_code)
+    application.include_router(auth_router, prefix="/api/auth", tags=["Authentication"])
+    application.include_router(cloud_router)
+    return application
+
+
+app = build_app()

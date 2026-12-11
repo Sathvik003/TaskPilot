@@ -42,8 +42,16 @@ import {
   saveConverterShortcut,
   validateConverterShortcut,
 } from '../utils/conversionShortcuts';
+import { useCloudMode } from './authStore';
 
 export function WorkspaceProvider({ children }) {
+  // Phase 3: in cloud mode (web) nothing here talks to a backend on this computer; the
+  // cloud views use /api/cloud with uploaded files instead.
+  const cloudMode = useCloudMode();
+  const cloudModeRef = useRef(cloudMode);
+  useEffect(() => {
+    cloudModeRef.current = cloudMode;
+  }, [cloudMode]);
   // Navigation & Top-level desktop state
   const [activeNav, setActiveNav] = useState('dashboard');
   const [organizerInitialTab, setOrganizerInitialTab] = useState('preview');
@@ -195,6 +203,7 @@ export function WorkspaceProvider({ children }) {
   const [wheelError, setWheelError] = useState(null);
 
   const refreshConversionHistory = useCallback(async () => {
+    if (cloudModeRef.current) return;
     setLoadingConversionHistory(true);
     try {
       const rows = await listConversionHistory(50);
@@ -296,6 +305,11 @@ export function WorkspaceProvider({ children }) {
 
       event.preventDefault();
 
+      if (cloudMode) {
+        setActiveNav('file-converter'); // cloud files are chosen in the converter, never by path
+        return;
+      }
+
       if (inspectedFile && !inspectedFile.isDemo && inspectedFile.path) {
         openRadialWheelForFiles([inspectedFile.path]);
         return;
@@ -321,6 +335,7 @@ export function WorkspaceProvider({ children }) {
     return () => window.removeEventListener('keydown', onGlobalKeyDown);
   }, [
     activeNav,
+    cloudMode,
     converterPaths,
     converterShortcut,
     inspectedFile,
@@ -437,6 +452,7 @@ export function WorkspaceProvider({ children }) {
   }, [scanning]);
 
   const refreshHistory = useCallback(async () => {
+    if (cloudModeRef.current) return;
     setLoadingHistory(true);
     setHistoryError(null);
     try {
@@ -458,6 +474,10 @@ export function WorkspaceProvider({ children }) {
     let isMounted = true;
 
     async function bootstrap() {
+      if (cloudModeRef.current) {
+        setBackendOnline(true); // the cloud service already answered sign-in and capabilities
+        return;
+      }
       const healthy = await checkBackendHealth();
       if (isMounted) setBackendOnline(healthy);
       if (!healthy) return;
@@ -635,6 +655,10 @@ export function WorkspaceProvider({ children }) {
 
   const handleOpenPicker = useCallback(async () => {
     setError(null);
+    if (cloudModeRef.current) {
+      setActiveNav('file-organizer'); // cloud: files are uploaded there, never picked by path
+      return;
+    }
     setOpeningPicker(true);
     try {
       const res = await openFolderPicker();
@@ -655,6 +679,10 @@ export function WorkspaceProvider({ children }) {
 
   const handleScan = useCallback(
     async (overrideFolderPath = null) => {
+      if (cloudModeRef.current) {
+        setActiveNav('file-organizer');
+        return null;
+      }
       const target = (typeof overrideFolderPath === 'string' ? overrideFolderPath : selectedFolder).trim();
       if (!target) {
         setError('Please select or enter a folder path to scan.');
@@ -1071,6 +1099,7 @@ export function WorkspaceProvider({ children }) {
       setInspectedFile,
       backendOnline,
       setBackendOnline,
+      cloudMode,
       reducedMotion,
       setReducedMotion,
       userProfile,
@@ -1167,6 +1196,7 @@ export function WorkspaceProvider({ children }) {
       selectedCategoryBrowse,
       inspectedFile,
       backendOnline,
+      cloudMode,
       reducedMotion,
       userProfile,
       updateUserProfile,

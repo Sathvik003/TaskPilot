@@ -15,6 +15,7 @@ import {
 import { useWorkspace } from '../../context/workspaceStore';
 import { checkBackendHealth } from '../../services/organizerApi';
 import { getConversionCapabilities, selectConversionDestination } from '../../services/conversionApi';
+import { authApi } from '../../services/authApi';
 import {
   DEFAULT_CONVERTER_SHORTCUT,
   formatShortcutDisplay,
@@ -37,18 +38,20 @@ export default function SettingsView() {
     setConverterDestination,
     resetConverterDestination,
     navigateToSection,
+    cloudMode,
   } = useWorkspace();
 
   const [shortcutFeedback, setShortcutFeedback] = useState(null);
   const [defaultConvDest, setDefaultConvDest] = useState('');
 
   useEffect(() => {
+    if (cloudMode) return; // cloud results are downloaded; there is no local destination folder
     getConversionCapabilities()
       .then((caps) => {
         if (caps?.default_destination) setDefaultConvDest(caps.default_destination);
       })
       .catch(() => {});
-  }, []);
+  }, [cloudMode]);
 
   useEffect(() => {
     if (!isCapturingShortcut) return undefined;
@@ -91,7 +94,12 @@ export default function SettingsView() {
   const hasElectron = typeof window !== 'undefined' && Boolean(window.electronAPI);
 
   const recheckBackend = async () => {
-    const ok = await checkBackendHealth();
+    const ok = cloudMode
+      ? await authApi.capabilities().then(
+          () => true,
+          () => false,
+        )
+      : await checkBackendHealth();
     setBackendOnline(ok);
   };
 
@@ -233,7 +241,8 @@ export default function SettingsView() {
         )}
       </div>
 
-      {/* File Converter Default Destination */}
+      {/* File Converter Default Destination (desktop only) */}
+      {!cloudMode && (
       <div className="desk-card rounded-2xl p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div className="flex items-start gap-3">
@@ -292,6 +301,7 @@ export default function SettingsView() {
           </button>
         </div>
       </div>
+      )}
 
       {/* Backend & Electron Diagnostics */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -299,7 +309,7 @@ export default function SettingsView() {
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-sm font-bold text-[#191A1D] font-display">
               <Server size={16} className="text-[#7770E8]" />
-              <span>FastAPI Backend</span>
+              <span>{cloudMode ? 'TaskPilot Service' : 'FastAPI Backend'}</span>
             </div>
             <span
               className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
@@ -311,7 +321,7 @@ export default function SettingsView() {
               {backendOnline === false ? 'Offline' : 'Connected'}
             </span>
           </div>
-          <p className="text-xs font-mono text-[#85858D]">http://127.0.0.1:8000</p>
+          <p className="text-xs font-mono text-[#85858D]">{cloudMode ? 'Cloud processing (web)' : 'http://127.0.0.1:8000'}</p>
           <button
             type="button"
             onClick={recheckBackend}

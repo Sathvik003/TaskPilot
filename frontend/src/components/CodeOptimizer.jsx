@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import OptimizeResults from './OptimizeResults';
 import { optimizeCode } from '../services/optimizerApi';
+import { useCloudMode } from '../context/authStore';
 
 const languages = [
   'Auto Detect',
@@ -108,6 +109,7 @@ export default function UserDashboard({ userId }) {
 }`;
 
 export default function CodeOptimizer() {
+  const cloudMode = useCloudMode();
   const [code, setCode] = useState('');
   const [language, setLanguage] = useState('Auto Detect');
   const [context, setContext] = useState('');
@@ -144,6 +146,7 @@ export default function CodeOptimizer() {
         code,
         language,
         context,
+        cloud: cloudMode,
       });
 
       setResults(data);
@@ -224,7 +227,7 @@ export default function CodeOptimizer() {
                   Retry Request
                 </button>
                 <span className="text-[11px] text-red-400/80">
-                  Target: <code className="bg-red-950/50 px-1.5 py-0.5 rounded text-[10.5px]">POST http://127.0.0.1:8000/optimize</code>
+                  Target: <code className="bg-red-950/50 px-1.5 py-0.5 rounded text-[10.5px]">{cloudMode ? 'POST /api/optimize (TaskPilot service)' : 'POST http://127.0.0.1:8000/optimize'}</code>
                 </span>
               </div>
             </div>

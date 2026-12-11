@@ -43,6 +43,11 @@ export function hasCsrfToken() {
   return Boolean(csrfToken);
 }
 
+/** Header object for state-changing requests to other /api services (Phase 3 cloud). */
+export function csrfHeaders() {
+  return csrfToken ? { 'X-CSRF-Token': csrfToken } : {};
+}
+
 // ── Helpers ────────────────────────────────────────────────────────────
 function describeDevice() {
   if (typeof navigator === 'undefined') return 'TaskPilot Web';

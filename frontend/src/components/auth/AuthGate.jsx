@@ -110,13 +110,20 @@ function DesktopSessionBanner({ desktop }) {
 }
 
 export default function AuthGate({ children }) {
-  const { status, unavailableReason, retry, welcome, dismissWelcome, isDesktop, desktop } = useAuth();
+  const { status, unavailableReason, retry, welcome, dismissWelcome, isDesktop, desktop, capabilities, capabilitiesError } =
+    useAuth();
 
   if (!AUTH_REQUIRED) return children;
   if (status === 'loading') return <LoadingScreen />;
   if (status === 'unavailable') return <UnavailableScreen reason={unavailableReason} onRetry={retry} />;
   if (status === 'onboarding') return <GoogleConsentScreen />;
   if (status !== 'authenticated') return <AuthScreen />;
+  // Phase 3: in the browser the workspace must know whether the backend runs in cloud mode
+  // before it mounts, so it never falls back to calling a backend on the user's computer.
+  if (!isDesktop && !capabilities) {
+    if (capabilitiesError) return <UnavailableScreen reason={capabilitiesError} onRetry={retry} />;
+    return <LoadingScreen />;
+  }
 
   return (
     <>

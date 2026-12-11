@@ -3,6 +3,8 @@
  * Communicates with the FastAPI backend at http://127.0.0.1:8000
  */
 
+import { AUTH_API_BASE, csrfHeaders } from './authApi';
+
 const API_BASE_URL =
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_API_BASE_URL) ||
   'http://127.0.0.1:8000';
@@ -15,7 +17,11 @@ const API_BASE_URL =
  * @param {string} [payload.context] - Optional user context
  * @returns {Promise<Object>} Backend response with optimized_code, changes, warnings, etc.
  */
-export async function optimizeCode({ code, language = 'Auto Detect', context = '' }) {
+export async function optimizeCode({ code, language = 'Auto Detect', context = '', cloud = false }) {
+  // Phase 3: in cloud mode the TaskPilot service runs the optimizer for the signed-in web
+  // session (/api/optimize, cookie + CSRF); desktop keeps the local /optimize endpoint.
+  const url = cloud ? `${AUTH_API_BASE}/api/optimize` : `${API_BASE_URL}/optimize`;
+  const serviceName = cloud ? 'the TaskPilot service' : `TaskPilot backend at ${API_BASE_URL}`;
   // Client-side pre-validation
   if (typeof code !== 'string' || !code.trim()) {
     throw new Error('Code cannot be empty. Please paste or enter code to optimize.');
@@ -25,11 +31,13 @@ export async function optimizeCode({ code, language = 'Auto Detect', context = '
   const timeoutId = setTimeout(() => controller.abort(), 65000); // 65s timeout
 
   try {
-    const response = await fetch(`${API_BASE_URL}/optimize`, {
+    const response = await fetch(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...(cloud ? csrfHeaders() : {}),
       },
+      ...(cloud ? { credentials: 'include', cache: 'no-store' } : {}),
       body: JSON.stringify({
         code,
         language: language || 'Auto Detect',
@@ -83,7 +91,7 @@ export async function optimizeCode({ code, language = 'Auto Detect', context = '
     // Provide friendly, actionable errors based on failure type
     if (err.name === 'AbortError') {
       throw new Error(
-        `Request timed out. The backend at ${API_BASE_URL} took longer than 65 seconds to respond.`
+        `Request timed out. ${cloud ? 'The TaskPilot service' : `The backend at ${API_BASE_URL}`} took longer than 65 seconds to respond.`
       );
     }
 
@@ -97,8 +105,10 @@ export async function optimizeCode({ code, language = 'Auto Detect', context = '
           err.message.includes('Load failed')))
     ) {
       throw new Error(
-        `Backend Offline: Unable to reach TaskPilot backend at ${API_BASE_URL}. ` +
-          'Please verify that your FastAPI server is running (e.g., uvicorn main:app --reload).'
+        cloud
+          ? `Unable to reach ${serviceName}. Check your connection and try again.`
+          : `Backend Offline: Unable to reach ${serviceName}. ` +
+              'Please verify that your FastAPI server is running (e.g., uvicorn main:app --reload).'
       );
     }
 

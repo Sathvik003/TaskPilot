@@ -41,3 +41,17 @@ export function accountInitials(user) {
   if (words.length === 1) return words[0][0].toUpperCase();
   return (String(user?.email || '').trim()[0] || 'T').toUpperCase();
 }
+
+/**
+ * Phase 3: true in the browser when the backend runs in cloud mode (capabilities report
+ * runtime_mode 'cloud'). File work then goes through /api/cloud with explicitly selected
+ * browser files, never to a backend on the user's computer. Electron is always local.
+ */
+export function useCloudMode() {
+  const ctx = useContext(AuthContext);
+  return isCloudRuntime(ctx);
+}
+
+export function isCloudRuntime(ctx) {
+  return Boolean(ctx && !ctx.isDesktop && ctx.capabilities?.runtime_mode === 'cloud');
+}

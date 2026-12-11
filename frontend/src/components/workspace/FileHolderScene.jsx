@@ -49,6 +49,7 @@ export default function FileHolderScene() {
     selectedCategoryBrowse,
     setSelectedCategoryBrowse,
     navigateToSection,
+    cloudMode,
   } = useWorkspace();
 
   const [folderPage, setFolderPage] = useState(1);
@@ -144,6 +145,21 @@ export default function FileHolderScene() {
   return (
     <div className="px-4 sm:px-6 pt-5 pb-12 max-w-6xl mx-auto space-y-6">
       {/* ── Workspace Root & Live Scan Strip ──────────────────── */}
+      {cloudMode ? (
+        <div className="rounded-2xl bg-white border border-[#191A1D]/[0.09] px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+          <span className="text-xs text-[#85858D]">
+            Web workspace: upload a batch of files to organize, review duplicates and empty files, or convert formats.
+          </span>
+          <button
+            type="button"
+            onClick={() => navigateToSection('file-organizer')}
+            className="inline-flex items-center gap-1.5 h-8 px-3.5 rounded-xl bg-[#191A1D] hover:bg-[#2E3036] text-white text-xs font-semibold cursor-pointer"
+          >
+            <FolderOpen size={13} />
+            Upload files
+          </button>
+        </div>
+      ) : (
       <div className="rounded-2xl bg-white border border-[#191A1D]/[0.09] px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-xs">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-[#85858D] mr-1">
@@ -194,6 +210,7 @@ export default function FileHolderScene() {
           </button>
         </div>
       </div>
+      )}
 
       {scanning && (
         <div className="px-4 py-3 rounded-2xl bg-white border border-[#7770E8]/30 flex flex-wrap items-center justify-between gap-2 text-xs shadow-sm animate-fade-in">
