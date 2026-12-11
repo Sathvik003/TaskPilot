@@ -369,10 +369,11 @@ describe('preload bridge', () => {
     return { exposed, invoke, requested };
   }
 
-  it('exposes only window.electronAPI with the four existing helpers', () => {
+  it('exposes only window.electronAPI with the four existing helpers and the auth bridge', () => {
     const { exposed, requested } = loadPreload();
     expect(Object.keys(exposed)).toEqual(['electronAPI']);
-    expect(Object.keys(exposed.electronAPI).sort()).toEqual(['getClipboardFiles', 'openPath', 'saveFileAs', 'selectFiles']);
+    // Phase 1D-2 adds `auth` (covered by authIpc.test.js); nothing else.
+    expect(Object.keys(exposed.electronAPI).sort()).toEqual(['auth', 'getClipboardFiles', 'openPath', 'saveFileAs', 'selectFiles']);
     expect(Object.isFrozen(exposed.electronAPI)).toBe(true);
     expect(requested).toEqual(['electron']);
   });

@@ -1,6 +1,7 @@
-import { useEffect } from 'react';
-import { Loader2, PartyPopper, WifiOff, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { CloudOff, Loader2, PartyPopper, ShieldAlert, WifiOff, X } from 'lucide-react';
 import { AUTH_REQUIRED, useAuth } from '../../context/authStore';
+import { formatRemaining } from '../../services/desktopAuthBridge';
 import { AuthLayout, BrandMark, Notice, PrimaryButton } from './AuthUi';
 import AuthScreen from './AuthScreen';
 import GoogleConsentScreen from './GoogleConsentScreen';
@@ -69,8 +70,47 @@ function UnavailableScreen({ reason, onRetry }) {
   );
 }
 
+/**
+ * Desktop app only: offline sign-in status and memory-only storage notice.
+ * Shows time left, never any token or lease content.
+ */
+function DesktopSessionBanner({ desktop }) {
+  const [hideMemoryNotice, setHideMemoryNotice] = useState(false);
+  const offline = desktop?.mode === 'offline' && desktop.offline;
+  const memoryOnly = desktop?.persistence === 'memory_only' && desktop.persistenceMessage && !hideMemoryNotice;
+  if (!offline && !memoryOnly) return null;
+  return (
+    <div className="fixed bottom-5 left-5 z-[85] max-w-md space-y-2">
+      {offline && (
+        <div role="status" className="desk-card rounded-2xl p-3.5 flex items-start gap-3 border border-amber-200 bg-amber-50/95">
+          <CloudOff size={16} className="text-amber-700 flex-shrink-0 mt-0.5" />
+          <p className="text-xs text-amber-900 leading-relaxed">
+            <span className="font-semibold">You&apos;re offline.</span> TaskPilot is using your saved sign-in:{' '}
+            <span className="font-semibold">{formatRemaining(desktop.offline.remainingSeconds)}</span> left before you need to
+            reconnect. Your local files keep working.
+          </p>
+        </div>
+      )}
+      {memoryOnly && (
+        <div role="status" className="desk-card rounded-2xl p-3.5 flex items-start gap-3">
+          <ShieldAlert size={16} className="text-[#7770E8] flex-shrink-0 mt-0.5" />
+          <p className="text-xs text-[#5A5B63] leading-relaxed flex-1">{desktop.persistenceMessage}</p>
+          <button
+            type="button"
+            onClick={() => setHideMemoryNotice(true)}
+            aria-label="Dismiss storage notice"
+            className="text-[#85858D] hover:text-[#191A1D] cursor-pointer"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function AuthGate({ children }) {
-  const { status, unavailableReason, retry, welcome, dismissWelcome } = useAuth();
+  const { status, unavailableReason, retry, welcome, dismissWelcome, isDesktop, desktop } = useAuth();
 
   if (!AUTH_REQUIRED) return children;
   if (status === 'loading') return <LoadingScreen />;
@@ -81,6 +121,7 @@ export default function AuthGate({ children }) {
   return (
     <>
       {children}
+      {isDesktop && <DesktopSessionBanner desktop={desktop} />}
       {welcome && <WelcomeToast welcome={welcome} onDismiss={dismissWelcome} />}
     </>
   );

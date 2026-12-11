@@ -2,10 +2,12 @@
 /**
  * TaskPilot desktop (Phase 1D-1) runtime configuration.
  *
- * Everything here is non-secret: paths, the loopback port and the renderer URL.
+ * Everything here is non-secret: paths, the loopback port, the renderer URL and the
+ * auth API origin.
  * The backend always binds to 127.0.0.1; the host is not configurable.
  */
 const path = require('node:path');
+const { parseAuthBaseUrl } = require('./auth/cloudClient.cjs');
 
 const BACKEND_HOST = '127.0.0.1';
 const DEFAULT_BACKEND_PORT = 8000;
@@ -48,6 +50,10 @@ function resolveDesktopConfig(env = process.env, { electronDir = __dirname } = {
   const python = path.resolve(env.TASKPILOT_PYTHON || path.join(backendDir, 'venv', 'Scripts', 'python.exe'));
   const port = parsePort(env.TASKPILOT_BACKEND_PORT, DEFAULT_BACKEND_PORT);
   const rendererUrl = parseRendererUrl(env.TASKPILOT_RENDERER_URL || DEFAULT_RENDERER_URL);
+  const backendOrigin = `http://${BACKEND_HOST}:${port}`;
+  // Phase 1D-2: where the cloud auth API lives. Development default: the local backend
+  // (it mounts /api/auth). https is required for anything not on this computer.
+  const authApiBase = parseAuthBaseUrl(env.TASKPILOT_AUTH_API_BASE || backendOrigin);
   return Object.freeze({
     frontendDir,
     backendDir,
@@ -56,7 +62,8 @@ function resolveDesktopConfig(env = process.env, { electronDir = __dirname } = {
     preloadScript: path.join(electronDir, 'preload.cjs'),
     host: BACKEND_HOST,
     port,
-    backendOrigin: `http://${BACKEND_HOST}:${port}`,
+    backendOrigin,
+    authApiBase,
     rendererUrl,
     rendererOrigin: new URL(rendererUrl).origin,
   });

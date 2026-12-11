@@ -93,6 +93,9 @@ class GoogleCompleteRegistrationRequest(BaseModel):
     privacy_version: Optional[str] = Field(default=None, max_length=64)
     phone_number: Optional[str] = Field(default=None, max_length=32)
     device_label: Optional[str] = Field(default=None, max_length=120)
+    # Desktop sign-up only: the PKCE verifier of the app that started Google sign-in.
+    # Ignored for web sign-up (bound to the browser by the OAuth transaction cookie).
+    code_verifier: Optional[str] = Field(default=None, min_length=43, max_length=128)
 
 
 class DesktopCodeExchangeRequest(BaseModel):

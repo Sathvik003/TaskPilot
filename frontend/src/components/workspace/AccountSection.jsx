@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Laptop, Loader2, LogOut, RefreshCw, Shield, ShieldOff } from 'lucide-react';
+import { CheckCircle2, CloudOff, Laptop, Loader2, LogOut, RefreshCw, Repeat, Shield, ShieldOff } from 'lucide-react';
 import { AUTH_REQUIRED, useAuth } from '../../context/authStore';
+import { formatRemaining } from '../../services/desktopAuthBridge';
 
 function formatDate(value) {
   if (!value) return '—';
@@ -43,7 +44,9 @@ function signedOutMessage(status, authRequired) {
 }
 
 export default function AccountSection({ authRequired = AUTH_REQUIRED }) {
-  const { status, user, sessionId, logout, logoutAll, listSessions, revokeSession } = useAuth();
+  const { status, user, sessionId, logout, logoutAll, listSessions, revokeSession, isDesktop, desktop, switchAccount } =
+    useAuth();
+  const offline = isDesktop && desktop?.mode === 'offline';
 
   const [sessions, setSessions] = useState([]);
   const [sessionsState, setSessionsState] = useState('loading'); // loading | error | ready
@@ -115,9 +118,15 @@ export default function AccountSection({ authRequired = AUTH_REQUIRED }) {
           <Shield size={15} className="text-[#7770E8]" />
           <h3 className="text-sm font-bold text-[#191A1D] font-display">TaskPilot Account</h3>
         </div>
-        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[10px] font-semibold text-emerald-700">
-          <CheckCircle2 size={11} /> Signed in · Email verified
-        </span>
+        {offline ? (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-50 border border-amber-200 text-[10px] font-semibold text-amber-800">
+            <CloudOff size={11} /> Signed in · Offline ({formatRemaining(desktop.offline?.remainingSeconds)} left)
+          </span>
+        ) : (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-[10px] font-semibold text-emerald-700">
+            <CheckCircle2 size={11} /> Signed in · Email verified
+          </span>
+        )}
       </div>
 
       <div>
@@ -218,6 +227,17 @@ export default function AccountSection({ authRequired = AUTH_REQUIRED }) {
           {busy === 'logout' ? <Loader2 size={13} className="animate-spin" /> : <LogOut size={13} />}
           Sign out
         </button>
+        {isDesktop && switchAccount && (
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() => run('switch', switchAccount)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#191A1D]/[0.1] hover:bg-[#F5F5F2] disabled:opacity-55 text-xs font-semibold text-[#191A1D] cursor-pointer"
+          >
+            {busy === 'switch' ? <Loader2 size={13} className="animate-spin" /> : <Repeat size={13} />}
+            Switch account
+          </button>
+        )}
         {!confirmAll ? (
           <button
             type="button"
@@ -229,7 +249,7 @@ export default function AccountSection({ authRequired = AUTH_REQUIRED }) {
           </button>
         ) : (
           <span className="inline-flex flex-wrap items-center gap-2 text-[11px] text-[#5A5B63]">
-            Sign out everywhere, including this browser?
+            Sign out everywhere, including this {isDesktop ? 'computer' : 'browser'}?
             <button
               type="button"
               disabled={busy !== null}

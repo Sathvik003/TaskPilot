@@ -7,11 +7,13 @@
  * Quit:     every quit goes through runQuitFlow(): the backend is never stopped while a
  *           job or file-changing request is running, and the user is asked whenever that
  *           cannot be confirmed.
- * Not here yet: the desktop sign-in bridge (Phase 1D-2) and packaging.
+ * Sign-in:  (Phase 1D-2) electron/auth/ — the session manager lives in this process; the
+ *           window only sees status through window.electronAPI.auth.
+ * Not here yet: packaging.
  */
 const fs = require('node:fs');
 const path = require('node:path');
-const { app, BrowserWindow, clipboard, dialog, ipcMain, session, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, session, shell } = require('electron');
 
 const { resolveDesktopConfig } = require('./config.cjs');
 const { BackendSupervisor, createPythonBackendSpec } = require('./backendSupervisor.cjs');
@@ -25,6 +27,10 @@ const {
   secureWebPreferences,
 } = require('./windowSecurity.cjs');
 const { createIpcHandlers, createSenderValidator, registerIpcHandlers } = require('./ipcHandlers.cjs');
+const { AuthManager } = require('./auth/authManager.cjs');
+const { forwardAuthStatus, registerAuthIpc } = require('./auth/authIpc.cjs');
+const { createCloudClient } = require('./auth/cloudClient.cjs');
+const { createSecureStore } = require('./auth/secureStore.cjs');
 
 app.setName('TaskPilot');
 app.enableSandbox();
@@ -38,6 +44,7 @@ if (!app.requestSingleInstanceLock()) {
 let mainWindow = null;
 let supervisor = null;
 let requestTracker = null;
+let authManager = null;
 let config = null;
 let quitState = 'idle'; // idle | running | done
 let logStream = null;
@@ -255,11 +262,13 @@ function createWindow() {
 
 async function onBlockedNavigation(kind) {
   if (kind === 'google-signin' && mainWindow && !mainWindow.isDestroyed()) {
+    // Google pages never load inside the TaskPilot window (RFC 8252: native apps use the
+    // system browser). The sign-in button opens the browser through electron/auth/.
     await dialog.showMessageBox(mainWindow, {
       type: 'info',
       title: 'Google sign-in',
-      message: 'Google sign-in for the desktop app is coming in the next update.',
-      detail: 'For now, please sign in with "Continue with email". Your existing account works the same way.',
+      message: 'Google sign-in opens in your web browser.',
+      detail: 'Use the "Continue with Google" button on the sign-in screen; TaskPilot will open Google in your browser and finish signing you in here.',
       buttons: ['OK'],
       noLink: true,
     });
@@ -343,8 +352,34 @@ async function main() {
     onRejected: (name) => log(`rejected IPC "${name}" from an untrusted sender`),
   });
 
+  startAuth(isTrustedSender);
+
   createWindow();
   log(`ready: backend ${supervisor.mode} at ${config.backendOrigin}, window ${config.rendererOrigin}`);
+}
+
+/** Phase 1D-2: desktop sign-in. Secrets stay in this process (see electron/auth/). */
+function startAuth(isTrustedSender) {
+  const cloud = createCloudClient({ baseUrl: config.authApiBase, userAgent: `TaskPilot-Desktop/${app.getVersion()}` });
+  const googleStartPrefix = `${cloud.origin}/api/auth/google/start?`;
+  authManager = new AuthManager({
+    cloud,
+    store: createSecureStore({ safeStorage, filePath: path.join(app.getPath('userData'), 'auth', 'session.enc') }),
+    openExternal: async (url) => {
+      // Only the auth API's own Google start address is ever opened, in the system browser.
+      if (typeof url !== 'string' || !url.startsWith(googleStartPrefix)) throw new Error('Refusing to open an unexpected URL.');
+      await shell.openExternal(url);
+    },
+    log: (msg) => log(`auth: ${msg}`),
+  });
+  registerAuthIpc({
+    ipcMain,
+    isTrustedSender,
+    manager: authManager,
+    onRejected: (name) => log(`rejected IPC "${name}" from an untrusted sender`),
+  });
+  forwardAuthStatus({ manager: authManager, getMainWindow: () => mainWindow, rendererOrigin: config.rendererOrigin });
+  authManager.init().catch(() => log('auth: initialisation failed'));
 }
 
 app.on('second-instance', () => {
@@ -369,6 +404,7 @@ app.on('before-quit', (event) => {
     .then((result) => {
       if (result === 'quit') {
         quitState = 'done';
+        if (authManager) authManager.shutdown();
         if (logStream) logStream.end();
         app.quit();
       } else {

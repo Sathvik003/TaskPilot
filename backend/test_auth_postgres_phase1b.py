@@ -295,12 +295,19 @@ class AuthPhase1BPostgresIntegrationTests(unittest.TestCase):
         with self.assertRaises(AuthenticationFailedError):
             self.svc.refresh_desktop_session(refresh_token=desk.refresh_token, ip_address="127.0.0.1")
 
+        # Phase 1D-2: replaying the rotated refresh token is reuse, so the whole desktop
+        # session was revoked; even the current (rotated) token no longer works.
+        with self.assertRaises(AuthenticationFailedError):
+            self.svc.refresh_desktop_session(refresh_token=rotated.refresh_token, ip_address="127.0.0.1")
+        self.assertIsNotNone(self.repo.get_session_by_id(desk.session_id)["revoked_at"])
+
+        # Only the web session is still active, so logout-all revokes exactly that one.
         revoked_count = self.svc.logout_all_sessions(
             user_id=user_id,
             platform="web",
             ip_address="127.0.0.1",
         )
-        self.assertEqual(revoked_count, 2)
+        self.assertEqual(revoked_count, 1)
 
         # Verify rollback SQL drops auth tables cleanly on disposable DB, then re-apply succeeds
         self.repo.run_rollback_001_for_testing()

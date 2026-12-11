@@ -116,7 +116,9 @@ class AuthRepository(Protocol):
         expires_at: datetime,
         now: datetime,
     ) -> None: ...
-    def consume_oauth_transaction(self, *, state: str, now: datetime) -> Optional[Dict[str, Any]]: ...
+    def consume_oauth_transaction(
+        self, *, state: str, now: datetime, platform: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]: ...
     def create_onboarding_token(
         self,
         *,
@@ -160,6 +162,7 @@ class AuthRepository(Protocol):
         now: datetime,
     ) -> Dict[str, Any]: ...
     def get_session_by_token_hash(self, token_hash: str) -> Optional[Dict[str, Any]]: ...
+    def get_session_by_id(self, session_id: str) -> Optional[Dict[str, Any]]: ...
     def touch_session(self, *, session_id: str, now: datetime, new_idle_expires_at: datetime) -> None: ...
     def rotate_session_token(
         self,
@@ -550,7 +553,11 @@ class PostgresAuthRepository:
                     ),
                 )
 
-    def consume_oauth_transaction(self, *, state: str, now: datetime) -> Optional[Dict[str, Any]]:
+    def consume_oauth_transaction(
+        self, *, state: str, now: datetime, platform: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
+        # platform, when given, restricts consumption to transactions of that platform
+        # (so a desktop-only abort can never consume a web sign-in transaction).
         with self._pool.connection() as conn:
             with conn.transaction():
                 row = conn.execute(
@@ -558,9 +565,10 @@ class PostgresAuthRepository:
                     UPDATE oauth_transactions
                     SET consumed_at = %s
                     WHERE state = %s AND consumed_at IS NULL AND expires_at > %s
+                      AND (%s::text IS NULL OR platform = %s::text)
                     RETURNING *
                     """,
-                    (now, state, now),
+                    (now, state, now, platform, platform),
                 ).fetchone()
                 return dict(row) if row else None
 
@@ -705,6 +713,23 @@ class PostgresAuthRepository:
                 out["id"] = str(out["id"])
                 out["user_id"] = str(out["user_id"])
                 return out
+
+    def get_session_by_id(self, session_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            uuid.UUID(str(session_id))
+        except (ValueError, TypeError):
+            return None
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM auth_sessions WHERE id = %s",
+                (str(session_id),),
+            ).fetchone()
+            if not row:
+                return None
+            out = dict(row)
+            out["id"] = str(out["id"])
+            out["user_id"] = str(out["user_id"])
+            return out
 
     def get_session_by_token_hash(self, token_hash: str) -> Optional[Dict[str, Any]]:
         with self._pool.connection() as conn:
@@ -1338,13 +1363,17 @@ class SQLiteAuthRepository:
                 ),
             )
 
-    def consume_oauth_transaction(self, *, state: str, now: datetime) -> Optional[Dict[str, Any]]:
+    def consume_oauth_transaction(
+        self, *, state: str, now: datetime, platform: Optional[str] = None
+    ) -> Optional[Dict[str, Any]]:
         with self._tx() as conn:
             row = conn.execute(
                 "SELECT * FROM oauth_transactions WHERE state = ? AND consumed_at IS NULL",
                 (state,),
             ).fetchone()
             if not row:
+                return None
+            if platform is not None and row["platform"] != platform:
                 return None
             exp = _parse_iso(row["expires_at"])
             if exp is not None and exp <= now:
@@ -1511,6 +1540,14 @@ class SQLiteAuthRepository:
             )
             row = conn.execute("SELECT * FROM auth_sessions WHERE id = ?", (session_id,)).fetchone()
             return self._row_to_session(row)  # type: ignore[return-value]
+
+    def get_session_by_id(self, session_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM auth_sessions WHERE id = ?",
+                (str(session_id),),
+            ).fetchone()
+            return self._row_to_session(row)
 
     def get_session_by_token_hash(self, token_hash: str) -> Optional[Dict[str, Any]]:
         with self._lock:

@@ -30,12 +30,16 @@ Control channel (one command per line on stdin):
   shutdown [id]         -> start draining, then stop when idle
   cancel_shutdown [id]  -> leave the draining state if the server is not stopping yet
 Replies are single stdout lines: ``@@TASKPILOT_CONTROL@@ {json}``.
+
+Phase 1D-2: query strings are stripped from uvicorn access-log lines, so one-time OAuth
+values (codes, states, onboarding tokens) never reach the backend log file.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import sys
@@ -408,6 +412,10 @@ def main() -> int:
         log_level="info",
         timeout_graceful_shutdown=GRACEFUL_TIMEOUT_AFTER_DRAIN,
     )
+    # uvicorn.Config has configured its loggers by now: strip query strings from access
+    # log lines so one-time values (OAuth codes, states, onboarding tokens) never reach
+    # the backend log file.
+    install_access_log_redaction()
     server = uvicorn.Server(config)
     controller = Controller(server, gate)
     threading.Thread(target=controller.run_reader, name=CONTROL_THREAD_NAME, daemon=True).start()
@@ -419,6 +427,28 @@ def main() -> int:
     wait_for_jobs()
     emit({"type": "exited"})
     return 0
+
+
+class QueryStringRedactionFilter(logging.Filter):
+    """Removes the query string from uvicorn access-log records.
+
+    uvicorn.access records carry args (client_addr, method, full_path, http_version,
+    status_code); full_path includes the query string. Only that argument is rewritten;
+    the record is never dropped.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str) and "?" in args[2]:
+            path = args[2].split("?", 1)[0]
+            record.args = args[:2] + (f"{path}?[redacted]",) + args[3:]
+        return True
+
+
+def install_access_log_redaction() -> None:
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, QueryStringRedactionFilter) for f in access.filters):
+        access.addFilter(QueryStringRedactionFilter())
 
 
 if __name__ == "__main__":

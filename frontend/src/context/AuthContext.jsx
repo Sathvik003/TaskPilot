@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AuthContext } from './authStore';
 import { AUTH_ERROR_MESSAGES, AuthApiError, authApi, setCsrfToken } from '../services/authApi';
+import { getDesktopAuthBridge } from '../services/desktopAuthBridge';
+import { DesktopAuthProvider } from './DesktopAuthContext';
 
 const CONSENT_PATH = '/auth/consent';
 const BROADCAST_CHANNEL = 'taskpilot-auth';
@@ -33,7 +35,19 @@ function stripAuthParamsFromUrl() {
 
 const SIGNED_OUT = { user: null, preferences: null, sessionId: null };
 
+/**
+ * Picks the authentication backend once, at mount:
+ * - inside the TaskPilot desktop app (window.electronAPI.auth exists): the Electron
+ *   main process holds the session; this page only sees status (DesktopAuthProvider)
+ * - in a browser: the existing HttpOnly-cookie web session (WebAuthProvider, unchanged)
+ */
 export function AuthProvider({ children }) {
+  const [bridge] = useState(() => getDesktopAuthBridge());
+  if (bridge) return <DesktopAuthProvider bridge={bridge}>{children}</DesktopAuthProvider>;
+  return <WebAuthProvider>{children}</WebAuthProvider>;
+}
+
+function WebAuthProvider({ children }) {
   const [state, setState] = useState(() => {
     const url = readAuthParamsFromUrl();
     return {
@@ -301,6 +315,7 @@ export function AuthProvider({ children }) {
   const value = useMemo(
     () => ({
       ...state,
+      isDesktop: false,
       capabilities,
       capabilitiesError,
       reloadCapabilities: loadCapabilities,

@@ -19,13 +19,17 @@ from .config import AuthSettings
 from .crypto import (
     EdDSAKeyManager,
     compute_csrf_token,
-    decrypt_secret_blob,
-    encrypt_secret_blob,
     generate_numeric_otp,
     generate_opaque_token,
     hash_opaque_token,
     hash_otp,
+    is_valid_client_state,
+    is_valid_s256_challenge,
+    mint_desktop_refresh_token,
+    open_oauth_transaction_secret,
+    parse_desktop_refresh_token,
     pkce_s256_challenge,
+    seal_oauth_transaction_secret,
     utcnow,
     verify_otp_hmac,
     verify_pkce_s256,
@@ -54,6 +58,21 @@ class AuthValidationError(ValueError):
 
 class AuthenticationFailedError(PermissionError):
     """401/403 authentication or verification failure."""
+
+
+class DesktopOAuthRedirectError(AuthenticationFailedError):
+    """A desktop Google sign-in failed after its transaction was identified.
+
+    Carries the validated loopback redirect and the desktop client's own state so the
+    callback can send the browser back to the waiting app with a short error code
+    (instead of leaving it waiting until its timeout). Never carries secrets.
+    """
+
+    def __init__(self, message: str, *, redirect_uri: str, client_state: str, error_code: str) -> None:
+        super().__init__(message)
+        self.redirect_uri = redirect_uri
+        self.client_state = client_state
+        self.error_code = error_code
 
 
 class AuthService:
@@ -153,7 +172,7 @@ class AuthService:
         now: datetime,
     ) -> DesktopAuthResponse:
         session_id = str(uuid.uuid4())
-        refresh_token = generate_opaque_token(36)
+        refresh_token = mint_desktop_refresh_token(self.settings.oauth_state_secret, session_id)
         token_hash = hash_opaque_token(refresh_token)
         idle_exp = now + timedelta(seconds=self.settings.desktop_refresh_ttl_seconds)
         max_exp = now + timedelta(seconds=self.settings.desktop_refresh_ttl_seconds)
@@ -501,22 +520,31 @@ class AuthService:
         platform: str,
         desktop_redirect_uri: Optional[str] = None,
         desktop_code_challenge: Optional[str] = None,
+        desktop_client_state: Optional[str] = None,
     ) -> Tuple[str, str]:
         if platform not in ("web", "desktop"):
             raise AuthValidationError("Platform must be 'web' or 'desktop'.")
 
         validated_redirect: Optional[str] = None
+        client_state: Optional[str] = None
         if platform == "desktop":
             validated_redirect = validate_desktop_loopback_redirect(desktop_redirect_uri)
-            if not desktop_code_challenge or len(desktop_code_challenge) < 43:
-                raise AuthValidationError("Valid PKCE code_challenge is required for desktop OAuth.")
+            if not is_valid_s256_challenge(desktop_code_challenge):
+                raise AuthValidationError("Valid PKCE S256 code_challenge is required for desktop OAuth.")
+            if not is_valid_client_state(desktop_client_state):
+                raise AuthValidationError("A client-generated state value is required for desktop OAuth.")
+            client_state = desktop_client_state
 
         now = self._now()
         state = generate_opaque_token(24)
         nonce = generate_opaque_token(24)
         code_verifier = generate_opaque_token(48)
         code_challenge = pkce_s256_challenge(code_verifier)
-        verifier_enc = encrypt_secret_blob(self.settings.oauth_state_secret, code_verifier)
+        verifier_enc = seal_oauth_transaction_secret(
+            self.settings.oauth_state_secret,
+            code_verifier=code_verifier,
+            client_state=client_state,
+        )
 
         self.repo.save_oauth_transaction(
             state=state,
@@ -555,7 +583,80 @@ class AuthService:
             if not expected_web_state or expected_web_state != state:
                 raise AuthenticationFailedError("OAuth browser state cookie mismatch.")
 
-        code_verifier = decrypt_secret_blob(self.settings.oauth_state_secret, str(tx["code_verifier_enc"]))
+        code_verifier, client_state = open_oauth_transaction_secret(
+            self.settings.oauth_state_secret, str(tx["code_verifier_enc"])
+        )
+        if platform == "desktop":
+            if not client_state:
+                # Transactions started before client state existed cannot be completed safely.
+                raise AuthenticationFailedError("Desktop sign-in must be restarted from the TaskPilot app.")
+            try:
+                return self._handle_google_callback_inner(
+                    tx=tx,
+                    platform=platform,
+                    code=code,
+                    code_verifier=code_verifier,
+                    client_state=client_state,
+                    device_label=device_label,
+                    user_agent=user_agent,
+                    ip_address=ip_address,
+                    now=now,
+                )
+            except (AuthenticationFailedError, GoogleOAuthError) as exc:
+                if isinstance(exc, DesktopOAuthRedirectError):
+                    raise
+                raise DesktopOAuthRedirectError(
+                    str(exc),
+                    redirect_uri=str(tx["desktop_redirect_uri"]),
+                    client_state=client_state,
+                    error_code="server_error",
+                ) from exc
+        return self._handle_google_callback_inner(
+            tx=tx,
+            platform=platform,
+            code=code,
+            code_verifier=code_verifier,
+            client_state=None,
+            device_label=device_label,
+            user_agent=user_agent,
+            ip_address=ip_address,
+            now=now,
+        )
+
+    def abort_desktop_google_oauth(self, *, state: str) -> Optional[Tuple[str, str]]:
+        """Google reported an error (e.g. the user cancelled) for a desktop transaction.
+
+        Consumes the transaction so it can never be completed later, and returns
+        (loopback redirect_uri, client_state) so the waiting app can be told. Returns None
+        for unknown/expired/web transactions; web transactions are left untouched.
+        """
+        now = self._now()
+        tx = self.repo.consume_oauth_transaction(state=state, now=now, platform="desktop")
+        if not tx:
+            return None
+        try:
+            _verifier, client_state = open_oauth_transaction_secret(
+                self.settings.oauth_state_secret, str(tx["code_verifier_enc"])
+            )
+        except Exception:
+            return None
+        if not client_state or not tx.get("desktop_redirect_uri"):
+            return None
+        return str(tx["desktop_redirect_uri"]), client_state
+
+    def _handle_google_callback_inner(
+        self,
+        *,
+        tx: Dict[str, Any],
+        platform: str,
+        code: str,
+        code_verifier: str,
+        client_state: Optional[str],
+        device_label: Optional[str],
+        user_agent: Optional[str],
+        ip_address: Optional[str],
+        now: datetime,
+    ) -> Dict[str, Any]:
         claims: VerifiedGoogleClaims = self.google_verifier.exchange_and_verify(
             code=code,
             code_verifier=code_verifier,
@@ -615,7 +716,7 @@ class AuthService:
                 "outcome": "desktop_code",
                 "code": desktop_code,
                 "redirect_uri": tx["desktop_redirect_uri"],
-                "state": state,
+                "state": client_state,
             }
 
         # Brand-new Google user -> DO NOT create users row yet; require post-OAuth onboarding consent
@@ -649,7 +750,7 @@ class AuthService:
             "onboarding_token": raw_onboarding,
             "email": claims.email,
             "full_name": claims.full_name,
-            "state": state,
+            "state": client_state,
             "redirect_uri": tx.get("desktop_redirect_uri"),
         }
 
@@ -665,6 +766,7 @@ class AuthService:
         device_label: Optional[str],
         user_agent: Optional[str],
         ip_address: Optional[str],
+        code_verifier: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not accepted_terms or not accepted_privacy:
             raise AuthValidationError(
@@ -682,6 +784,25 @@ class AuthService:
         )
         if not pending:
             raise AuthenticationFailedError("Onboarding token is invalid or has expired.")
+
+        if str(pending["platform"]) == "desktop":
+            # The onboarding token travels through the browser (loopback URL), so holding
+            # it is not proof of being the app that started sign-in. Desktop sign-up must
+            # also present the PKCE verifier for the challenge bound to this token. The
+            # token is already consumed, so a missing or wrong proof cannot be retried.
+            challenge = pending.get("desktop_code_challenge")
+            if not challenge or not code_verifier or not verify_pkce_s256(code_verifier, str(challenge)):
+                self.repo.log_audit_event(
+                    user_id=None,
+                    event_type="google_onboarding_pkce_failed",
+                    platform="desktop",
+                    ip_address=ip_address,
+                    metadata={},
+                    now=now,
+                )
+                raise AuthenticationFailedError(
+                    "Desktop sign-up could not be verified. Please continue with Google again."
+                )
 
         try:
             user_row = self.repo.create_user_with_identity(
@@ -793,7 +914,10 @@ class AuthService:
         now = self._now()
         old_hash = hash_opaque_token(refresh_token)
         sess = self.repo.get_session_by_token_hash(old_hash)
-        if not sess or sess.get("platform") != "desktop" or sess.get("revoked_at") is not None:
+        if not sess:
+            self._revoke_on_refresh_replay(refresh_token, ip_address=ip_address)
+            raise AuthenticationFailedError("Session is revoked or invalid.")
+        if sess.get("platform") != "desktop" or sess.get("revoked_at") is not None:
             raise AuthenticationFailedError("Session is revoked or invalid.")
         if sess["idle_expires_at"] <= now or sess["max_expires_at"] <= now:
             raise AuthenticationFailedError("Session has expired. Please sign in again.")
@@ -802,7 +926,7 @@ class AuthService:
         if not user_row or user_row.get("status") != "active":
             raise AuthenticationFailedError("Account is suspended or unavailable.")
 
-        new_refresh = generate_opaque_token(36)
+        new_refresh = mint_desktop_refresh_token(self.settings.oauth_state_secret, str(sess["id"]))
         new_hash = hash_opaque_token(new_refresh)
         new_idle = min(
             now + timedelta(seconds=self.settings.desktop_refresh_ttl_seconds),
@@ -816,6 +940,8 @@ class AuthService:
             new_idle_expires_at=new_idle,
         )
         if not rotated:
+            # Lost a race with another refresh using the same token: that is token reuse too.
+            self._revoke_on_refresh_replay(refresh_token, ip_address=ip_address)
             raise AuthenticationFailedError("Refresh token was already rotated or revoked.")
 
         access_jwt = self.key_manager.issue_desktop_access_jwt(
@@ -849,6 +975,35 @@ class AuthService:
             session_id=str(sess["id"]),
         )
 
+    def _revoke_on_refresh_replay(self, refresh_token: str, *, ip_address: Optional[str]) -> bool:
+        """A server-issued refresh token that is no longer current was presented again.
+
+        Either a stolen copy or a stale client is replaying an already-rotated token, so
+        the whole session is revoked: both parties must sign in again (OAuth 2.0 Security
+        BCP refresh-token reuse detection). Tokens without a valid server MAC are ignored,
+        so guessing a session id cannot revoke anyone's session.
+        """
+        session_id = parse_desktop_refresh_token(self.settings.oauth_state_secret, refresh_token)
+        if not session_id:
+            return False
+        sess = self.repo.get_session_by_id(session_id)
+        if not sess or sess.get("platform") != "desktop" or sess.get("revoked_at") is not None:
+            return False
+        if sess.get("token_hash") == hash_opaque_token(refresh_token):
+            return False  # still the current token: not a replay
+        now = self._now()
+        revoked = self.repo.revoke_session(session_id=str(sess["id"]), user_id=str(sess["user_id"]), now=now)
+        if revoked:
+            self.repo.log_audit_event(
+                user_id=str(sess["user_id"]),
+                event_type="refresh_token_reuse_detected",
+                platform="desktop",
+                ip_address=ip_address,
+                metadata={"session_id": str(sess["id"])},
+                now=now,
+            )
+        return revoked
+
     def authenticate_web_cookie(self, raw_session_token: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         now = self._now()
         sess = self.repo.get_session_by_token_hash(hash_opaque_token(raw_session_token))
@@ -873,6 +1028,21 @@ class AuthService:
 
     def authenticate_bearer_jwt(self, token: str) -> Tuple[Dict[str, Any], str]:
         claims = self.key_manager.verify_jwt(token, audience="taskpilot-api")
+        if claims.get("token_use") != "desktop_access":
+            raise AuthenticationFailedError("Not a desktop access token.")
+        # A revoked or expired session invalidates its access tokens immediately, not
+        # only when the 15-minute JWT expires.
+        now = self._now()
+        sess = self.repo.get_session_by_id(str(claims["sid"]))
+        if (
+            not sess
+            or sess.get("platform") != "desktop"
+            or sess.get("revoked_at") is not None
+            or str(sess.get("user_id")) != str(claims["sub"])
+            or sess["idle_expires_at"] <= now
+            or sess["max_expires_at"] <= now
+        ):
+            raise AuthenticationFailedError("Session is revoked or expired.")
         user_row = self.repo.get_user_by_id(str(claims["sub"]))
         if not user_row or user_row.get("status") != "active":
             raise AuthenticationFailedError("Account unavailable.")

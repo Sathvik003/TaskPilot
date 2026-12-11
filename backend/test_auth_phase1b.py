@@ -87,6 +87,8 @@ def _make_settings(**overrides: Any) -> AuthSettings:
 
 
 FAKE_RESEND_KEY = "re_unit_test_fake_key_not_real_0000"
+# Phase 1D-2: desktop Google sign-in requires a client-generated state (32-128 base64url chars).
+DESKTOP_CLIENT_STATE = "desktopClientState_0123456789abcdefABCDEF"
 
 
 class _FakeResendResponse:
@@ -593,12 +595,12 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
         code_verifier = "a" * 64
         challenge = pkce_s256_challenge(code_verifier)
         g_start = self.client.get(
-            f"/api/auth/google/start?platform=desktop&redirect_uri=http://127.0.0.1:49999/callback&code_challenge={challenge}",
+            f"/api/auth/google/start?platform=desktop&redirect_uri=http://127.0.0.1:49999/callback&code_challenge={challenge}&state={DESKTOP_CLIENT_STATE}",
             follow_redirects=False,
         )
         self.assertEqual(g_start.status_code, 302)
         bad_redir = self.client.get(
-            f"/api/auth/google/start?platform=desktop&redirect_uri=https://evil.com/callback&code_challenge={challenge}",
+            f"/api/auth/google/start?platform=desktop&redirect_uri=https://evil.com/callback&code_challenge={challenge}&state={DESKTOP_CLIENT_STATE}",
             follow_redirects=False,
         )
         self.assertEqual(bad_redir.status_code, 400)
@@ -681,7 +683,7 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
         code_verifier = "pkce_verifier_" + ("x" * 50)
         challenge = pkce_s256_challenge(code_verifier)
         g_start = self.client.get(
-            f"/api/auth/google/start?platform=desktop&redirect_uri=http://127.0.0.1:49999/callback&code_challenge={challenge}",
+            f"/api/auth/google/start?platform=desktop&redirect_uri=http://127.0.0.1:49999/callback&code_challenge={challenge}&state={DESKTOP_CLIENT_STATE}",
             follow_redirects=False,
         )
         self.assertEqual(g_start.status_code, 302)
@@ -701,6 +703,7 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
                 "onboarding_token": onb_token,
                 "accepted_terms": True,
                 "accepted_privacy": True,
+                "code_verifier": code_verifier,
             },
         )
         self.assertEqual(comp.status_code, 200)
@@ -718,7 +721,7 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
         code_verifier2 = "pkce_verifier_" + ("z" * 50)
         challenge2 = pkce_s256_challenge(code_verifier2)
         g_start2 = self.client.get(
-            f"/api/auth/google/start?platform=desktop&redirect_uri=http://127.0.0.1:49998/callback&code_challenge={challenge2}",
+            f"/api/auth/google/start?platform=desktop&redirect_uri=http://127.0.0.1:49998/callback&code_challenge={challenge2}&state={DESKTOP_CLIENT_STATE}",
             follow_redirects=False,
         )
         state2 = g_start2.headers["location"].split("state=", 1)[1].split("&", 1)[0]

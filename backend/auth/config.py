@@ -167,6 +167,9 @@ class AuthSettings:
     gmail_app_password: Optional[str] = field(default=None, repr=False)
     gmail_smtp_host: str = "smtp.gmail.com"
     gmail_smtp_port: int = 587
+    # Development only: where the persistent per-user Ed25519 signing key lives when no
+    # TASKPILOT_JWT_PRIVATE_KEY_PEM/PATH is configured (always outside the repository).
+    jwt_dev_key_path: Optional[str] = None
 
     @property
     def is_production(self) -> bool:
@@ -283,6 +286,37 @@ class AuthSettings:
             )
 
 
+DEV_JWT_KEY_FILENAME = "dev_jwt_ed25519.pem"
+
+
+def default_dev_jwt_key_path() -> Path:
+    """%LOCALAPPDATA%\\TaskPilot\\auth\\dev_jwt_ed25519.pem (next to the dev auth database)."""
+    return default_auth_sqlite_path().parent / DEV_JWT_KEY_FILENAME
+
+
+def resolve_dev_jwt_key_path(env: str, has_configured_key: bool) -> Optional[str]:
+    """Development-only persistent signing key location; None for test/staging/production
+    or when a real key is configured. Never raises: settings are loaded when main.py is
+    imported, and a bad auth path must not stop the file organizer. The location is
+    validated (validate_dev_jwt_key_path) only when the key is actually loaded."""
+    if env != "development" or has_configured_key:
+        return None
+    configured = (os.getenv("TASKPILOT_JWT_DEV_KEY_PATH") or "").strip()
+    target = Path(configured).expanduser() if configured else default_dev_jwt_key_path()
+    return str(target.resolve())
+
+
+def validate_dev_jwt_key_path(path: str) -> str:
+    """Refuses a signing-key location inside the repository (it could be committed)."""
+    resolved = Path(path).resolve()
+    if _is_inside(resolved, REPO_ROOT.resolve()):
+        raise RuntimeError(
+            "TASKPILOT_JWT_DEV_KEY_PATH must point outside the TaskPilot repository "
+            "(signing keys must never be stored where they could be committed)."
+        )
+    return str(resolved)
+
+
 def _read_pem_from_env_or_path(pem_var: str, path_var: str) -> Optional[str]:
     raw_pem = os.getenv(pem_var)
     if raw_pem and not _is_placeholder(raw_pem):
@@ -383,6 +417,7 @@ def load_auth_settings() -> AuthSettings:
         gmail_app_password=_normalize_app_password(os.getenv("GMAIL_APP_PASSWORD")),
         gmail_smtp_host=(os.getenv("GMAIL_SMTP_HOST") or "smtp.gmail.com").strip(),
         gmail_smtp_port=_parse_port(os.getenv("GMAIL_SMTP_PORT"), 587),
+        jwt_dev_key_path=resolve_dev_jwt_key_path(env, bool(jwt_priv)),
     )
     return settings
 

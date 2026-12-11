@@ -135,6 +135,27 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(rb.cors_origins_of(app), ("http://localhost:5173",))
         self.assertEqual(rb.cors_origins_of(object()), ())
 
+    def test_access_log_query_strings_are_redacted(self) -> None:
+        import logging
+
+        f = rb.QueryStringRedactionFilter()
+        secret_path = "/api/auth/google/callback?code=SECRET-CODE&state=SECRET-STATE"
+        rec = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1,
+                                '%s - "%s %s HTTP/%s" %d', ("127.0.0.1:5", "GET", secret_path, "1.1", 302), None)
+        self.assertTrue(f.filter(rec))
+        line = rec.getMessage()
+        self.assertNotIn("SECRET", line)
+        self.assertIn("/api/auth/google/callback?[redacted]", line)
+        plain = logging.LogRecord("uvicorn.access", logging.INFO, __file__, 1,
+                                  '%s - "%s %s HTTP/%s" %d', ("127.0.0.1:5", "GET", "/health", "1.1", 200), None)
+        self.assertTrue(f.filter(plain))
+        self.assertIn("/health HTTP", plain.getMessage())
+        # Installing twice adds the filter once.
+        rb.install_access_log_redaction()
+        rb.install_access_log_redaction()
+        access = logging.getLogger("uvicorn.access")
+        self.assertEqual(sum(isinstance(x, rb.QueryStringRedactionFilter) for x in access.filters), 1)
+
 
 # ── request gate ────────────────────────────────────────────────────────────
 
