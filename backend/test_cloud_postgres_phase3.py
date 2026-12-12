@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 import shutil
 import socket
 import subprocess
@@ -29,7 +30,12 @@ from cloud.config import CloudSettings
 from cloud.repository import CloudJobRepository
 from cloud.service import CloudService
 
-PG18_BIN = Path(r"C:\Program Files\PostgreSQL\18\bin")
+# Windows: the local PostgreSQL 18 install; Linux (Docker test image): TASKPILOT_PG_BIN.
+PG18_BIN = Path(os.environ.get("TASKPILOT_PG_BIN") or r"C:\Program Files\PostgreSQL\18\bin")
+_EXE = ".exe" if os.name == "nt" else ""
+# Linux: keep the server's Unix socket inside the throw-away cluster folder.
+def _socket_opt(pg_dir: str) -> str:
+    return "" if os.name == "nt" else f" -k {pg_dir}"
 
 
 def _free_port() -> int:
@@ -56,7 +62,7 @@ class CloudPostgresPhase3Tests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        initdb, pg_ctl = PG18_BIN / "initdb.exe", PG18_BIN / "pg_ctl.exe"
+        initdb, pg_ctl = PG18_BIN / f"initdb{_EXE}", PG18_BIN / f"pg_ctl{_EXE}"
         if not initdb.is_file() or not pg_ctl.is_file():
             raise unittest.SkipTest("PostgreSQL 18 binaries not installed")
         cls._pg_dir = tempfile.mkdtemp(prefix="tp_phase3_pg_")
@@ -66,7 +72,7 @@ class CloudPostgresPhase3Tests(unittest.TestCase):
         try:
             # (Windows) never PIPE pg_ctl start output: the server inherits the handle
             subprocess.run([str(pg_ctl), "-D", cls._pg_dir, "-l", str(Path(cls._pg_dir) / "pg.log"),
-                            "-o", f"-p {port} -h 127.0.0.1", "-w", "-t", "60", "start"],
+                            "-o", f"-p {port} -h 127.0.0.1" + _socket_opt(cls._pg_dir), "-w", "-t", "60", "start"],
                            check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=90)
             with psycopg.connect(f"postgresql://postgres@127.0.0.1:{port}/postgres", autocommit=True,
@@ -82,7 +88,7 @@ class CloudPostgresPhase3Tests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
-        pg_ctl = PG18_BIN / "pg_ctl.exe"
+        pg_ctl = PG18_BIN / f"pg_ctl{_EXE}"
         if cls._pg_dir and pg_ctl.is_file():
             subprocess.run([str(pg_ctl), "-D", cls._pg_dir, "stop", "-m", "immediate"], check=False,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)

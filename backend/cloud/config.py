@@ -28,6 +28,9 @@ class CloudSettings:
     max_active_jobs_per_user: int  # jobs still holding files
     sqlite_path: Optional[str]    # development job store when DATABASE_URL is unset
     database_url: Optional[str]
+    # Phase 4 bounds: all users' stored uploads + outputs, and one user's uploads per 24 h
+    max_storage_bytes: int = 8 * 1024 ** 3
+    daily_upload_bytes_per_user: int = 2 * 1024 ** 3
 
 
 def load_cloud_settings(*, max_file_bytes: int, max_batch_bytes: int, database_url: Optional[str],
@@ -50,4 +53,6 @@ def load_cloud_settings(*, max_file_bytes: int, max_batch_bytes: int, database_u
         max_active_jobs_per_user=_int_env("TASKPILOT_CLOUD_MAX_ACTIVE_JOBS", 5),
         sqlite_path=sqlite_path,
         database_url=database_url,
+        max_storage_bytes=_int_env("TASKPILOT_CLOUD_MAX_STORAGE_BYTES", 8 * 1024 ** 3),
+        daily_upload_bytes_per_user=_int_env("TASKPILOT_CLOUD_DAILY_UPLOAD_BYTES", 2 * 1024 ** 3),
     )

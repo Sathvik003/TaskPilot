@@ -1,0 +1,3 @@
+# Test-only dependencies (FastAPI TestClient). Not installed in the production image.
+-r requirements.txt
+httpx2==2.16.2

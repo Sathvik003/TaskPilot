@@ -108,7 +108,8 @@ class CloudService:
         self.now = now_fn
         self._run_inline = run_inline  # tests: run workers synchronously
         self._reserve_lock = threading.Lock()
-        self._reserved: Dict[str, int] = {}
+        self._reserved: Dict[str, int] = {}        # in-flight upload bytes per job
+        self._reserved_user: Dict[str, int] = {}   # ... per user (daily quota)
         self._stop = threading.Event()
         self._sweeper: Optional[threading.Thread] = None
 
@@ -139,6 +140,10 @@ class CloudService:
         if kind and job["kind"] != kind:
             raise CloudJobError(f"This is not a {kind} job.", status=409)
         return job
+
+    def _require_storage_headroom(self) -> None:
+        if self.repo.stored_bytes() >= self.settings.max_storage_bytes:
+            raise CloudJobError("TaskPilot is busy right now. Please try again in a few minutes.", status=507)
 
     def _input_path(self, user_id: str, job_id: str) -> Path:
         return self.storage.area(user_id, job_id, INPUT)
@@ -229,14 +234,21 @@ class CloudService:
             raise UploadRejected("A file with this name was already uploaded to this job.", status=409)
 
         jid = job["job_id"]
-        with self._reserve_lock:  # count, size and in-flight uploads checked together
+        with self._reserve_lock:  # count, size, quotas and in-flight uploads checked together
             count, used = self.repo.input_totals(job_id=jid, user_id=user_id)
             if count >= self.settings.max_files_per_job:
                 raise UploadRejected("Too many files in this job.", status=413)
             remaining = self.settings.max_batch_bytes - used - self._reserved.get(jid, 0)
             if content_length > remaining:
                 raise UploadRejected(f"This upload would exceed the {self.settings.max_batch_bytes // (1024 * 1024)} MB batch limit.", status=413)
+            today = self.repo.user_upload_bytes_since(user_id=user_id, since=self.now() - timedelta(hours=24))
+            if today + self._reserved_user.get(user_id, 0) + content_length > self.settings.daily_upload_bytes_per_user:
+                raise UploadRejected("You have reached today's upload allowance. Please try again later.", status=429)
+            in_flight = sum(self._reserved.values())
+            if self.repo.stored_bytes() + in_flight + content_length > self.settings.max_storage_bytes:
+                raise UploadRejected("TaskPilot is busy right now. Please try again in a few minutes.", status=507)
             self._reserved[jid] = self._reserved.get(jid, 0) + content_length
+            self._reserved_user[user_id] = self._reserved_user.get(user_id, 0) + content_length
         try:
             key, size, sha = await self.storage.write_stream(
                 user_id, jid, rel, chunks, max_file_bytes=self.settings.max_file_bytes,
@@ -249,9 +261,10 @@ class CloudService:
                                      size_bytes=size, sha256=sha, now=self.now())
         finally:
             with self._reserve_lock:
-                self._reserved[jid] = self._reserved.get(jid, 0) - content_length
-                if self._reserved[jid] <= 0:
-                    self._reserved.pop(jid, None)
+                for book, key in ((self._reserved, jid), (self._reserved_user, user_id)):
+                    book[key] = book.get(key, 0) - content_length
+                    if book[key] <= 0:
+                        book.pop(key, None)
         n, total = self.repo.input_totals(job_id=jid, user_id=user_id)
         self.repo.update_job(job_id=jid, user_id=user_id, now=self.now(), file_count=n, total_bytes=total,
                              phase_label=f"{n} file(s) uploaded.")
@@ -310,6 +323,7 @@ class CloudService:
         if job["status"] not in ("READY", "COMPLETED") or not analysis:
             raise CloudJobError("Analyze the batch before exporting.", status=409)
         plan = self._export_plan(analysis, approved_moves, approved_duplicates, approved_empty_files)
+        self._require_storage_headroom()
         jid = job["job_id"]
         if not self.repo.update_job(job_id=jid, user_id=user_id, now=self.now(), expect_status=("READY", "COMPLETED"),
                                     status="EXPORTING", phase_label="Building organized ZIP...", progress_pct=5,
@@ -445,6 +459,7 @@ class CloudService:
         valid = [f for f in inspection["files"] if f.get("valid")]
         if not valid:
             raise CloudJobError("None of the uploaded files can be converted.")
+        self._require_storage_headroom()
         jid = job["job_id"]
         if not self.repo.update_job(job_id=jid, user_id=user_id, now=self.now(), expect_status=("UPLOADING",),
                                     status="PROCESSING", phase_label=f"Converting {len(valid)} file(s) to {target}...",
@@ -454,11 +469,11 @@ class CloudService:
         return self.repo.get_job(job_id=jid, user_id=user_id)
 
     def _convert_worker(self, user_id: str, job_id: str, target: str, mode: Optional[str], valid: List[Dict[str, Any]]) -> None:
-        from conversion.conversion_service import (
-            _convert_merge_pdf, _convert_pdf_single, _convert_single_item)
-        from conversion.conversion_validators import validate_conversion_source_file
+        # Phase 4: every conversion runs in an isolated child process (cloud/sandbox.py).
+        from .sandbox import run_conversion
 
         out_dir = str(self.storage.area(user_id, job_id, OUTPUT))
+        work_dir = self.storage.job_dir(user_id, job_id) / "work"
         reserved: Set[str] = set()
         items: List[Dict[str, Any]] = []
         done = failed = 0
@@ -475,20 +490,19 @@ class CloudService:
         try:
             srcs = [str(self.storage.resolve_key(user_id, job_id, f["original_path"])) for f in valid]
             if target == "MERGE_PDF":
-                merged = _convert_merge_pdf([validate_conversion_source_file(s) for s in srcs], out_dir, reserved)
+                merged = run_conversion({"op": "merge", "sources": srcs, "out_dir": out_dir, "reserved": sorted(reserved)},
+                                        work_dir=work_dir)["output"]
                 rec = record(merged)
                 done = len(valid)
                 items = [{"name": f["name"], "status": "COMPLETED", "output_file_id": rec["file_id"]} for f in valid]
             else:
                 for i, (f, src) in enumerate(zip(valid, srcs)):
                     try:
-                        src_ok = validate_conversion_source_file(src)
-                        warnings: List[str] = []
-                        if f["source_format"] == "PDF" and target == "DOCX":
-                            out = _convert_pdf_single(src_ok, target, out_dir, reserved,
-                                                      conversion_mode=mode or "editable", warnings_out=warnings)
-                        else:
-                            out = _convert_single_item(src_ok, f["source_format"], target, out_dir, reserved)
+                        res = run_conversion({"op": "item", "source": src, "source_format": f["source_format"], "target": target,
+                                              "mode": mode, "out_dir": out_dir, "reserved": sorted(reserved)},
+                                             work_dir=work_dir)
+                        out, warnings = res["output"], res["warnings"]
+                        reserved.add(out.lower())
                         rec = record(out)
                         items.append({"name": f["name"], "status": "COMPLETED", "output_file_id": rec["file_id"], "warnings": warnings})
                         done += 1

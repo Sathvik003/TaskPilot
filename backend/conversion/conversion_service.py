@@ -1822,6 +1822,15 @@ def _convert_pdf_single(
             doc.close()
 
 
+def _soffice_command(soffice: str, *args: str) -> List[str]:
+    """LibreOffice command line. The cloud conversion sandbox sets TASKPILOT_LO_PROFILE_DIR
+    so every job runs with its own throw-away profile (macros disabled there); without it
+    (desktop) the command is unchanged."""
+    profile = (os.environ.get("TASKPILOT_LO_PROFILE_DIR") or "").strip()
+    extra = [f"-env:UserInstallation={Path(profile).resolve().as_uri()}"] if profile else []
+    return [soffice, *extra, *args]
+
+
 def _convert_libreoffice_to(
     src_path: str,
     target_ext_no_dot: str,
@@ -1838,7 +1847,7 @@ def _convert_libreoffice_to(
     os.makedirs(staging_dir, exist_ok=True)
     try:
         proc = subprocess.run(
-            [soffice, "--headless", "--norestore", "--convert-to", fmt_clean, "--outdir", staging_dir, src_path],
+            _soffice_command(soffice, "--headless", "--norestore", "--convert-to", fmt_clean, "--outdir", staging_dir, src_path),
             capture_output=True,
             text=True,
             timeout=120,
@@ -2061,7 +2070,7 @@ def _convert_single_item(
                     os.makedirs(staging_dir, exist_ok=True)
                     try:
                         proc = subprocess.run(
-                            [soffice, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", staging_dir, src_path],
+                            _soffice_command(soffice, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", staging_dir, src_path),
                             capture_output=True,
                             text=True,
                             timeout=120,

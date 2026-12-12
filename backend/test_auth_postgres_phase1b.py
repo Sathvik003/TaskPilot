@@ -36,7 +36,12 @@ from auth.email_service import MockEmailProvider  # noqa: E402
 from auth.google_oidc import VerifiedGoogleClaims  # noqa: E402
 from auth.service import AuthService, AuthenticationFailedError  # noqa: E402
 
-PG18_BIN = Path(r"C:\Program Files\PostgreSQL\18\bin")
+# Windows: the local PostgreSQL 18 install; Linux (Docker test image): TASKPILOT_PG_BIN.
+PG18_BIN = Path(os.environ.get("TASKPILOT_PG_BIN") or r"C:\Program Files\PostgreSQL\18\bin")
+_EXE = ".exe" if os.name == "nt" else ""
+# Linux: keep the server's Unix socket inside the throw-away cluster folder.
+def _socket_opt(pg_dir: str) -> str:
+    return "" if os.name == "nt" else f" -k {pg_dir}"
 
 
 def _free_port() -> int:
@@ -75,8 +80,8 @@ class AuthPhase1BPostgresIntegrationTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        initdb = PG18_BIN / "initdb.exe"
-        pg_ctl = PG18_BIN / "pg_ctl.exe"
+        initdb = PG18_BIN / f"initdb{_EXE}"
+        pg_ctl = PG18_BIN / f"pg_ctl{_EXE}"
         if not initdb.is_file() or not pg_ctl.is_file():
             raise RuntimeError("PostgreSQL 18 binaries not found at C:\\Program Files\\PostgreSQL\\18\\bin")
 
@@ -101,7 +106,7 @@ class AuthPhase1BPostgresIntegrationTests(unittest.TestCase):
                     "-l",
                     str(Path(cls._pg_dir) / "pg.log"),
                     "-o",
-                    f"-p {cls._pg_port} -h 127.0.0.1",
+                    f"-p {cls._pg_port} -h 127.0.0.1" + _socket_opt(cls._pg_dir),
                     "-w",
                     "-t",
                     "60",
@@ -124,7 +129,7 @@ class AuthPhase1BPostgresIntegrationTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
-        pg_ctl = PG18_BIN / "pg_ctl.exe"
+        pg_ctl = PG18_BIN / f"pg_ctl{_EXE}"
         if cls._pg_dir and pg_ctl.is_file():
             subprocess.run(
                 [str(pg_ctl), "-D", cls._pg_dir, "stop", "-m", "immediate"],

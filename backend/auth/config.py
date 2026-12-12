@@ -11,10 +11,13 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
+from urllib.parse import urlsplit
 from dotenv import load_dotenv
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
-REPO_ROOT = BACKEND_DIR.parent
+# The checkout root (backend/..). In the Docker image the backend sits directly below the
+# filesystem root (/app), so the backend folder itself is the protected tree there.
+REPO_ROOT = BACKEND_DIR.parent if BACKEND_DIR.parent != Path(BACKEND_DIR.anchor) else BACKEND_DIR
 load_dotenv(dotenv_path=BACKEND_DIR / ".env")
 
 AUTH_SQLITE_FILENAME = "taskpilot_auth.sqlite3"
@@ -170,6 +173,12 @@ class AuthSettings:
     # Development only: where the persistent per-user Ed25519 signing key lives when no
     # TASKPILOT_JWT_PRIVATE_KEY_PEM/PATH is configured (always outside the repository).
     jwt_dev_key_path: Optional[str] = None
+    # Phase 4: where TASKPILOT_JWT_PRIVATE_KEY_PATH pointed (None when the PEM came from the
+    # environment). Used only to refuse a development key in staging/production.
+    jwt_private_key_path: Optional[str] = None
+    # False when TASKPILOT_OAUTH_STATE_SECRET was missing and the OTP pepper was reused
+    # (acceptable in development only).
+    oauth_state_secret_configured: bool = field(default=True, repr=False)
 
     @property
     def is_production(self) -> bool:
@@ -190,24 +199,101 @@ class AuthSettings:
         # (file organizer, converter etc. keep working). Instead the email provider
         # refuses every send with a clear error - see build_email_provider().
         if self.is_production:
-            missing = []
-            if _is_placeholder(self.database_url):
-                missing.append("DATABASE_URL")
-            if self.test_ephemeral_secrets:
-                missing.extend(["TASKPILOT_OTP_PEPPER", "TASKPILOT_CSRF_SECRET"])
-            if _is_placeholder(self.jwt_private_key_pem):
-                missing.append("TASKPILOT_JWT_PRIVATE_KEY_PEM or TASKPILOT_JWT_PRIVATE_KEY_PATH")
-            if self.email_mode not in REAL_EMAIL_MODES or self.email_delivery_problem():
-                missing.append(
-                    "TASKPILOT_EMAIL_MODE=gmail (GMAIL_SMTP_USER, GMAIL_APP_PASSWORD) "
-                    "or TASKPILOT_EMAIL_MODE=resend (RESEND_API_KEY, RESEND_FROM_EMAIL)"
-                )
-            if not self.cookie_secure:
-                missing.append("TASKPILOT_COOKIE_SECURE=true")
+            missing = self.production_problems()
             if missing:
                 raise RuntimeError(
                     "Missing required production auth configuration: " + ", ".join(missing)
                 )
+
+    def production_problems(self) -> List[str]:
+        """Everything that makes this configuration unsafe for staging/production.
+
+        Each entry names the setting and the rule; secret values are never included.
+        """
+        problems: List[str] = []
+        if _is_placeholder(self.database_url):
+            problems.append("DATABASE_URL")
+        elif not str(self.database_url).startswith(("postgresql://", "postgres://")):
+            problems.append("DATABASE_URL must be a PostgreSQL URL")
+
+        # Secrets: present, not development fallbacks, long enough and distinct.
+        if self.test_ephemeral_secrets:
+            problems.extend(["TASKPILOT_OTP_PEPPER", "TASKPILOT_CSRF_SECRET"])
+        if not self.oauth_state_secret_configured:
+            problems.append("TASKPILOT_OAUTH_STATE_SECRET")
+        secrets_by_name = {
+            "TASKPILOT_OTP_PEPPER": self.otp_pepper,
+            "TASKPILOT_CSRF_SECRET": self.csrf_secret,
+            "TASKPILOT_OAUTH_STATE_SECRET": self.oauth_state_secret,
+        }
+        for name, value in secrets_by_name.items():
+            if value and len(value) < MIN_SECRET_LENGTH and name not in problems:
+                problems.append(f"{name} must be at least {MIN_SECRET_LENGTH} characters")
+            if value and "do-not-use-in-prod" in value and name not in problems:
+                problems.append(name)
+        values = [v for v in secrets_by_name.values() if v]
+        if len(set(values)) != len(values):
+            problems.append("TASKPILOT_OTP_PEPPER, TASKPILOT_CSRF_SECRET and TASKPILOT_OAUTH_STATE_SECRET must all differ")
+
+        # Signing key: configured, and never the per-user development key.
+        if _is_placeholder(self.jwt_private_key_pem):
+            problems.append("TASKPILOT_JWT_PRIVATE_KEY_PEM or TASKPILOT_JWT_PRIVATE_KEY_PATH")
+        if self.jwt_private_key_path and _looks_like_dev_key_path(self.jwt_private_key_path):
+            problems.append("TASKPILOT_JWT_PRIVATE_KEY_PATH must not be the development signing key")
+        if self.jwt_key_id.startswith(DEV_KEY_ID_PREFIX):
+            problems.append("TASKPILOT_JWT_KEY_ID must not use the development key id prefix")
+
+        # Email: a real provider that is ready to send.
+        if self.email_mode not in REAL_EMAIL_MODES or self.email_delivery_problem():
+            problems.append(
+                "TASKPILOT_EMAIL_MODE=gmail (GMAIL_SMTP_USER, GMAIL_APP_PASSWORD) "
+                "or TASKPILOT_EMAIL_MODE=resend (RESEND_API_KEY, RESEND_FROM_EMAIL)"
+            )
+
+        # Google sign-in: real credentials and an https callback on a trusted API host.
+        if _is_placeholder(self.google_client_id) or not str(self.google_client_id).endswith(".apps.googleusercontent.com"):
+            problems.append("GOOGLE_OAUTH_CLIENT_ID")
+        if _is_placeholder(self.google_client_secret):
+            problems.append("GOOGLE_OAUTH_CLIENT_SECRET")
+        redirect = urlsplit(self.google_redirect_uri or "")
+        if (
+            redirect.scheme != "https"
+            or not redirect.hostname
+            or redirect.hostname not in self.trusted_hosts
+            or redirect.path != "/api/auth/google/callback"
+            or redirect.query
+            or redirect.fragment
+        ):
+            problems.append("GOOGLE_OAUTH_REDIRECT_URI must be https://<trusted API host>/api/auth/google/callback")
+
+        # Browser-facing origins and hosts: explicit, https only, never local.
+        if not self.cors_allowed_origins:
+            problems.append("CORS_ALLOWED_ORIGINS")
+        for origin in self.cors_allowed_origins:
+            if not _is_public_https_origin(origin):
+                problems.append("CORS_ALLOWED_ORIGINS must contain only https origins of public hosts")
+                break
+        if not _is_public_https_origin(self.web_app_base_url):
+            problems.append("WEB_APP_BASE_URL must be an https origin")
+        elif self.web_app_base_url not in self.cors_allowed_origins:
+            problems.append("WEB_APP_BASE_URL must be listed in CORS_ALLOWED_ORIGINS")
+        if not self.trusted_hosts:
+            problems.append("TRUSTED_HOSTS")
+        for host in self.trusted_hosts:
+            if host in _LOCAL_HOSTS or "*" in host or "." not in host:
+                problems.append("TRUSTED_HOSTS must list explicit public host names (no wildcards or local hosts)")
+                break
+
+        # Cookies
+        if not self.cookie_secure:
+            problems.append("TASKPILOT_COOKIE_SECURE=true")
+        if self.cookie_samesite.lower() not in ("lax", "strict"):
+            problems.append("session cookie SameSite must be Lax or Strict")
+        if self.cookie_domain:
+            domain = self.cookie_domain.lstrip(".").lower()
+            if "." not in domain or not any(h == domain or h.endswith("." + domain) for h in self.trusted_hosts):
+                problems.append("TASKPILOT_COOKIE_DOMAIN must be a parent domain of a trusted API host")
+        return problems
 
     def email_delivery_problem(self) -> Optional[str]:
         """Returns why real email delivery is unavailable, or None when it is ready.
@@ -287,6 +373,34 @@ class AuthSettings:
 
 
 DEV_JWT_KEY_FILENAME = "dev_jwt_ed25519.pem"
+# Covers auth.crypto.DEV_KEY_ID_PREFIX ("tp-dev-ed25519-"); kept here to avoid an import cycle.
+DEV_KEY_ID_PREFIX = "tp-dev-"
+MIN_SECRET_LENGTH = 32
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0", "testserver"})
+
+
+def _is_public_https_origin(origin: Optional[str]) -> bool:
+    parts = urlsplit(origin or "")
+    return (
+        parts.scheme == "https"
+        and bool(parts.hostname)
+        and parts.hostname not in _LOCAL_HOSTS
+        and "." in (parts.hostname or "")
+        and "*" not in (origin or "")
+        and parts.path in ("", "/")
+        and not parts.query
+        and not parts.username
+    )
+
+
+def _looks_like_dev_key_path(path: str) -> bool:
+    p = Path(path)
+    if p.name.lower() == DEV_JWT_KEY_FILENAME:
+        return True
+    try:
+        return _is_inside(p.resolve(), default_dev_jwt_key_path().parent.resolve())
+    except OSError:
+        return False
 
 
 def default_dev_jwt_key_path() -> Path:
@@ -349,18 +463,26 @@ def load_auth_settings() -> AuthSettings:
     if _is_placeholder(csrf_secret):
         csrf_secret = "dev-ephemeral-csrf-secret-do-not-use-in-prod"
         ephemeral = True
-    if _is_placeholder(oauth_secret):
+    oauth_configured = not _is_placeholder(oauth_secret)
+    if not oauth_configured:
         oauth_secret = otp_pepper
 
     jwt_priv = _read_pem_from_env_or_path("TASKPILOT_JWT_PRIVATE_KEY_PEM", "TASKPILOT_JWT_PRIVATE_KEY_PATH")
     jwt_pub = _read_pem_from_env_or_path("TASKPILOT_JWT_PUBLIC_KEY_PEM", "TASKPILOT_JWT_PUBLIC_KEY_PATH")
+    raw_key_path = (os.getenv("TASKPILOT_JWT_PRIVATE_KEY_PATH") or "").strip()
+    key_path = raw_key_path if raw_key_path and not _is_placeholder(raw_key_path) and not (
+        os.getenv("TASKPILOT_JWT_PRIVATE_KEY_PEM") and not _is_placeholder(os.getenv("TASKPILOT_JWT_PRIVATE_KEY_PEM"))
+    ) else None
 
     cookie_domain = (os.getenv("TASKPILOT_COOKIE_DOMAIN") or "").strip() or None
     default_secure = env in ("staging", "production")
     cookie_secure = _parse_bool(os.getenv("TASKPILOT_COOKIE_SECURE"), default_secure)
 
-    origins = _parse_csv(os.getenv("CORS_ALLOWED_ORIGINS"), DEFAULT_DEV_ORIGINS)
-    hosts = _parse_csv(os.getenv("TRUSTED_HOSTS"), DEFAULT_TRUSTED_HOSTS)
+    # Staging/production list origins and hosts explicitly; the local development
+    # defaults are never added there.
+    production_like = env in ("staging", "production")
+    origins = _parse_csv(os.getenv("CORS_ALLOWED_ORIGINS"), () if production_like else DEFAULT_DEV_ORIGINS)
+    hosts = _parse_csv(os.getenv("TRUSTED_HOSTS"), () if production_like else DEFAULT_TRUSTED_HOSTS)
 
     db_url = (os.getenv("DATABASE_URL") or "").strip() or None
     sqlite_auth_db = (os.getenv("TASKPILOT_AUTH_SQLITE_PATH") or "").strip() or None
@@ -418,6 +540,8 @@ def load_auth_settings() -> AuthSettings:
         gmail_smtp_host=(os.getenv("GMAIL_SMTP_HOST") or "smtp.gmail.com").strip(),
         gmail_smtp_port=_parse_port(os.getenv("GMAIL_SMTP_PORT"), 587),
         jwt_dev_key_path=resolve_dev_jwt_key_path(env, bool(jwt_priv)),
+        jwt_private_key_path=key_path,
+        oauth_state_secret_configured=oauth_configured,
     )
     return settings
 

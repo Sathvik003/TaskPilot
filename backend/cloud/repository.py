@@ -254,6 +254,18 @@ class CloudJobRepository:
             params += (role,)
         return self._exec(sql, params)
 
+    # ── quotas (Phase 4) ──
+    def user_upload_bytes_since(self, *, user_id: str, since: datetime) -> int:
+        """Bytes this user uploaded into jobs created since `since` (kept after files expire)."""
+        row = self._one("SELECT COALESCE(SUM(total_bytes), 0) AS b FROM cloud_jobs WHERE user_id = ? AND created_at >= ?",
+                        (user_id, self._ts(since)))
+        return int(row["b"]) if row else 0
+
+    def stored_bytes(self) -> int:
+        """Bytes of all files currently held for every user (records go when files are purged)."""
+        row = self._one("SELECT COALESCE(SUM(size_bytes), 0) AS b FROM cloud_files", ())
+        return int(row["b"]) if row else 0
+
     # ── expiry sweep (system, across users) ──
     def expired_jobs(self, *, now: datetime, limit: int = 500) -> List[Tuple[str, str]]:
         rows = self._all("SELECT job_id, user_id FROM cloud_jobs WHERE purged_at IS NULL AND expires_at <= ? "

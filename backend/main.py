@@ -11,6 +11,7 @@ from auth.routes import router as auth_router
 from local_data.authz import require_desktop_user
 from local_data.identity import LocalIdentityMiddleware
 from local_data.routes import router as local_data_router
+from security_headers import SecurityHeadersMiddleware
 
 _AUTH_SETTINGS = load_auth_settings()
 
@@ -28,6 +29,9 @@ def build_app(settings=_AUTH_SETTINGS) -> FastAPI:
 
 
 def _base_app(settings, **kwargs) -> FastAPI:
+    if settings.is_production:
+        # Phase 4: no interactive API docs or schema on a public deployment.
+        kwargs.update(docs_url=None, redoc_url=None, openapi_url=None)
     application = FastAPI(
         title="TaskPilot API",
         description="Backend API for TaskPilot AI Desktop Automation & Code Optimizer",
@@ -35,6 +39,10 @@ def _base_app(settings, **kwargs) -> FastAPI:
         **kwargs,
     )
     _add_security_middleware(application, settings)
+    if settings.runtime_mode == "cloud":
+        # Added last, so it is outermost: host/CORS rejections get the headers too.
+        # HSTS only where the API is served over https (staging/production).
+        application.add_middleware(SecurityHeadersMiddleware, hsts=settings.is_production)
     application.get("/")(home)
     application.get("/health")(health_check)
     return application

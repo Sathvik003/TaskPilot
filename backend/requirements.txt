@@ -1,0 +1,35 @@
+# TaskPilot backend — production dependencies (Phase 4).
+# Pinned to the versions the test suites run against (Python 3.14).
+# Used by the Linux Docker image (cloud mode) and by the Windows desktop backend.
+# Test-only packages are in requirements-dev.txt.
+
+# Web framework / server
+fastapi==0.165.0
+starlette==1.10.0
+pydantic==2.14.4
+uvicorn==0.54.0
+anyio==4.16.0
+
+# Authentication, sessions, signing
+PyJWT==2.15.1
+cryptography==50.0.2
+google-auth==2.63.1
+requests==2.34.2
+python-dotenv==1.2.4
+
+# PostgreSQL (cloud mode)
+psycopg[binary]==3.3.9
+psycopg-binary==3.3.9
+psycopg-pool==3.3.3
+
+# File conversion / organizer engines
+pillow==13.0.0
+pymupdf==2.2
+pdf2docx==0.5.13
+python-docx==1.2.0
+python-pptx==1.0.2
+openpyxl==3.1.5
+lxml==6.2.1
+
+# AI code optimizer
+google-genai==3.6.1

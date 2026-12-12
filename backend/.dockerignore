@@ -1,0 +1,29 @@
+# Allow-list: only application code, requirements and tests enter the build context.
+# Secrets (.env, keys), databases, backups and the Windows venv can never be sent to Docker.
+*
+!requirements.txt
+!requirements-dev.txt
+!main.py
+!optimizer_service.py
+!security_headers.py
+!auth/
+!cloud/
+!conversion/
+!organizer/
+!local_data/
+!docker/
+!test_*.py
+
+# Never, even inside the allowed folders
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite3
+**/*.sqlite3-*
+**/__pycache__
+**/*.pyc
+test_real_downloads_scan.py

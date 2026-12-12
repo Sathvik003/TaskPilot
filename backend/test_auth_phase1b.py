@@ -86,6 +86,15 @@ def _make_settings(**overrides: Any) -> AuthSettings:
     return AuthSettings(**data)
 
 
+# Phase 4: the browser-facing settings a valid staging/production deployment must have.
+PRODUCTION_SITE: Dict[str, Any] = {
+    "google_redirect_uri": "https://api.taskpilot.com/api/auth/google/callback",
+    "cors_allowed_origins": ("https://app.taskpilot.com",),
+    "trusted_hosts": ("api.taskpilot.com",),
+    "web_app_base_url": "https://app.taskpilot.com",
+    "oauth_state_secret_configured": True,
+}
+
 FAKE_RESEND_KEY = "re_unit_test_fake_key_not_real_0000"
 # Phase 1D-2: desktop Google sign-in requires a client-generated state (32-128 base64url chars).
 DESKTOP_CLIENT_STATE = "desktopClientState_0123456789abcdefABCDEF"
@@ -314,6 +323,7 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
             jwt_private_key_pem=pem,
             cookie_secure=True,
             test_ephemeral_secrets=False,
+            **PRODUCTION_SITE,
         )
         good_prod.validate_for_startup()
 
@@ -1188,7 +1198,7 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
             encryption_algorithm=serialization.NoEncryption(),
         ).decode("utf-8")
         prod = dict(env="production", database_url="postgresql://u:p@db.example.com:5432/tp",
-                    jwt_private_key_pem=pem, cookie_secure=True, test_ephemeral_secrets=False)
+                    jwt_private_key_pem=pem, cookie_secure=True, test_ephemeral_secrets=False, **PRODUCTION_SITE)
         _gmail_settings(**prod).validate_for_startup()
         with self.assertRaises(RuntimeError):
             _gmail_settings(gmail_app_password=None, **prod).validate_for_startup()
