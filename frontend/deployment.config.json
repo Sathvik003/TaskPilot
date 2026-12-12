@@ -1,4 +1,4 @@
 {
-  "webOrigin": "https://vercel-project.invalid",
-  "apiOrigin": "https://render-service.invalid"
+  "webOrigin": "https://taskpilot-web-chi.vercel.app",
+  "apiOrigin": "https://taskpilot-api-a9sf.onrender.com"
 }
