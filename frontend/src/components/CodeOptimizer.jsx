@@ -15,7 +15,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import OptimizeResults from './OptimizeResults';
-import { optimizeCode } from '../services/optimizerApi';
+import { OptimizerServiceError, optimizeCode } from '../services/optimizerApi';
 import { useCloudMode } from '../context/authStore';
 
 const languages = [
@@ -117,6 +117,7 @@ export default function CodeOptimizer() {
   const [results, setResults] = useState(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState(null);
+  const [errorFromService, setErrorFromService] = useState(false); // Phase 4: desktop -> TaskPilot service
 
   const dropdownRef = useRef(null);
 
@@ -153,6 +154,7 @@ export default function CodeOptimizer() {
     } catch (err) {
       // Do not silently fall back to fake results
       setResults(null);
+      setErrorFromService(err instanceof OptimizerServiceError);
       setError(err.message || 'An unexpected error occurred while communicating with the backend.');
     } finally {
       setAnalyzing(false);
@@ -227,7 +229,7 @@ export default function CodeOptimizer() {
                   Retry Request
                 </button>
                 <span className="text-[11px] text-red-400/80">
-                  Target: <code className="bg-red-950/50 px-1.5 py-0.5 rounded text-[10.5px]">{cloudMode ? 'POST /api/optimize (TaskPilot service)' : 'POST http://127.0.0.1:8000/optimize'}</code>
+                  Target: <code className="bg-red-950/50 px-1.5 py-0.5 rounded text-[10.5px]">{cloudMode || errorFromService ? 'POST /api/optimize (TaskPilot service)' : 'POST http://127.0.0.1:8000/optimize'}</code>
                 </span>
               </div>
             </div>

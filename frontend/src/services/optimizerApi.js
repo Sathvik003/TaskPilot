@@ -17,6 +17,39 @@ const API_BASE_URL =
  * @param {string} [payload.context] - Optional user context
  * @returns {Promise<Object>} Backend response with optimized_code, changes, warnings, etc.
  */
+/** Error from the desktop bridge, with the HTTP-like status and retry hint for the UI. */
+export class OptimizerServiceError extends Error {
+  constructor(message, { status = 0, retryAfterSeconds = null, isNetworkError = false } = {}) {
+    super(message);
+    this.name = 'OptimizerServiceError';
+    this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
+    this.isNetworkError = isNetworkError;
+  }
+}
+
+/** Returns the result (remote mode), or null when the page should use the local backend. */
+async function optimizeThroughDesktopBridge({ code, language, context }) {
+  const bridge = typeof window !== 'undefined' ? window.electronAPI?.optimizer : null;
+  if (!bridge || typeof bridge.run !== 'function') return null;
+  let reply;
+  try {
+    reply = await bridge.run({ code, language: language || 'Auto Detect', context: context || '' });
+  } catch {
+    throw new OptimizerServiceError('TaskPilot could not start the optimization. Please try again.');
+  }
+  if (!reply || reply.mode !== 'remote') return null;
+  if (reply.ok && reply.data && typeof reply.data.optimized_code === 'string') return reply.data;
+  const err = reply.error || {};
+  let message = typeof err.message === 'string' && err.message ? err.message : 'The code could not be optimized. Please try again.';
+  if (err.status === 429 && err.retryAfterSeconds) message = `${message} (try again in ${err.retryAfterSeconds}s)`;
+  throw new OptimizerServiceError(message, {
+    status: Number(err.status) || 0,
+    retryAfterSeconds: err.retryAfterSeconds || null,
+    isNetworkError: Boolean(err.isNetworkError),
+  });
+}
+
 export async function optimizeCode({ code, language = 'Auto Detect', context = '', cloud = false }) {
   // Phase 3: in cloud mode the TaskPilot service runs the optimizer for the signed-in web
   // session (/api/optimize, cookie + CSRF); desktop keeps the local /optimize endpoint.
@@ -25,6 +58,14 @@ export async function optimizeCode({ code, language = 'Auto Detect', context = '
   // Client-side pre-validation
   if (typeof code !== 'string' || !code.trim()) {
     throw new Error('Code cannot be empty. Please paste or enter code to optimize.');
+  }
+
+  // Phase 4: in the installed desktop app the Electron main process runs the request
+  // against the TaskPilot service with the signed-in session (the page never holds a
+  // token). In development the bridge answers mode 'local' and the local backend is used.
+  if (!cloud) {
+    const remote = await optimizeThroughDesktopBridge({ code, language, context });
+    if (remote) return remote;
   }
 
   const controller = new AbortController();

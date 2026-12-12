@@ -39,7 +39,13 @@ def build_auth_service(
     email_provider: Optional[EmailProvider] = None,
     google_verifier: Optional[GoogleOIDCVerifier] = None,
 ) -> AuthService:
+    from . import desktop_verify
+
     cfg = settings or load_auth_settings()
+    if cfg.runtime_mode != "cloud" and desktop_verify.verify_only_enabled():
+        # Phase 4 production desktop: this backend never issues tokens, so it never builds
+        # the auth service (and never creates or loads a signing key).
+        raise RuntimeError("Local sign-in is disabled: this desktop backend only verifies TaskPilot tokens.")
     cfg.validate_for_startup()
 
     if repo is None:

@@ -80,6 +80,14 @@ def resolve_credential(token: str) -> Optional[LocalIdentity]:
     if not token or len(token) > _MAX_TOKEN_LEN:
         return None
     try:
+        from auth import desktop_verify
+
+        verify_only = desktop_verify.verify_only_enabled()
+    except Exception:
+        return None  # an invalid auth mode never grants an identity
+    if verify_only:
+        return _resolve_with_remote_keys(token)
+    try:
         from auth.dependencies import get_auth_service
 
         svc = get_auth_service()
@@ -101,6 +109,26 @@ def resolve_credential(token: str) -> Optional[LocalIdentity]:
             return LocalIdentity(str(claims["sub"]), OFFLINE_LEASE)
     except Exception:
         pass
+    return None
+
+
+def _resolve_with_remote_keys(token: str) -> Optional[LocalIdentity]:
+    """Phase 4 production desktop: verify-only against the cloud API's public JWKS.
+    No local auth service, database or signing key is involved. Fails closed."""
+    try:
+        from auth.desktop_verify import TokenRejected, get_desktop_verifier
+
+        verifier = get_desktop_verifier()
+    except Exception:
+        return None
+    for verify, method in ((verifier.verify_access, ACCESS), (verifier.verify_lease, OFFLINE_LEASE)):
+        try:
+            claims = verify(token)
+        except TokenRejected:
+            continue
+        except Exception:
+            return None
+        return LocalIdentity(str(claims["sub"]), method)
     return None
 
 

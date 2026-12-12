@@ -30,6 +30,8 @@ const { createIpcHandlers, createSenderValidator, registerIpcHandlers } = requir
 const { AuthManager } = require('./auth/authManager.cjs');
 const { forwardAuthStatus, registerAuthIpc } = require('./auth/authIpc.cjs');
 const { createCloudClient } = require('./auth/cloudClient.cjs');
+const { createOptimizerClient } = require('./auth/optimizerClient.cjs');
+const { registerOptimizerIpc } = require('./auth/optimizerIpc.cjs');
 const { createSecureStore } = require('./auth/secureStore.cjs');
 const { attachLocalApiIdentity } = require('./auth/localApiIdentity.cjs');
 
@@ -280,7 +282,8 @@ async function onBlockedNavigation(kind) {
 
 async function main() {
   try {
-    config = resolveDesktopConfig();
+    // Phase 4: a packaged app always runs the production profile (fixed API, verify-only backend).
+    config = resolveDesktopConfig(process.env, { packaged: app.isPackaged });
   } catch (err) {
     fatal('TaskPilot cannot start', err.message);
     return;
@@ -380,6 +383,20 @@ function startAuth(isTrustedSender) {
     onRejected: (name) => log(`rejected IPC "${name}" from an untrusted sender`),
   });
   forwardAuthStatus({ manager: authManager, getMainWindow: () => mainWindow, rendererOrigin: config.rendererOrigin });
+  // Phase 4: the Code Optimizer. Remote (production): this process calls the TaskPilot API with
+  // the desktop access token; the page never sees it. Local (development): the page keeps
+  // using the local backend's /optimize.
+  registerOptimizerIpc({
+    ipcMain,
+    isTrustedSender,
+    mode: config.optimizerMode,
+    manager: authManager,
+    client:
+      config.optimizerMode === 'remote'
+        ? createOptimizerClient({ baseUrl: config.authApiBase, userAgent: `TaskPilot-Desktop/${app.getVersion()}` })
+        : null,
+    onRejected: (name) => log(`rejected IPC "${name}" from an untrusted sender`),
+  });
   // Phase 2A: local records are owned by the signed-in user. The main process adds the
   // credential to the window's requests to the local backend; the page never sees it.
   attachLocalApiIdentity({

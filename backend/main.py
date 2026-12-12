@@ -6,6 +6,7 @@ from typing import List
 from optimizer_service import optimize_code as run_optimizer
 from organizer.router import router as organizer_router
 from conversion.conversion_routes import router as conversion_router
+from auth import desktop_verify
 from auth.config import load_auth_settings
 from auth.routes import router as auth_router
 from local_data.authz import require_desktop_user
@@ -29,7 +30,7 @@ def build_app(settings=_AUTH_SETTINGS) -> FastAPI:
 
 
 def _base_app(settings, **kwargs) -> FastAPI:
-    if settings.is_production:
+    if settings.is_production or (settings.runtime_mode != "cloud" and desktop_verify.verify_only_enabled()):
         # Phase 4: no interactive API docs or schema on a public deployment.
         kwargs.update(docs_url=None, redoc_url=None, openapi_url=None)
     application = FastAPI(
@@ -162,8 +163,20 @@ def optimize_code(request: OptimizeRequest):
 
 
 def _build_desktop_app(settings) -> FastAPI:
+    # Phase 4: the installed (production) desktop app signs in against the cloud API. Its
+    # local backend only VERIFIES tokens with the cloud's public keys: no local sign-in
+    # routes, no signing key, and no local AI optimizer (the app calls the cloud
+    # /api/optimize from the Electron main process instead).
+    verify_only = desktop_verify.verify_only_enabled()
+    if verify_only:
+        from local_data.authz import enforcement_enabled
+
+        if not enforcement_enabled():
+            raise RuntimeError("verify_only desktop mode requires TASKPILOT_LOCAL_AUTHZ=enforce.")
+        desktop_verify.get_desktop_verifier()  # validates the issuer / JWKS settings at startup
     application = _base_app(settings)
-    application.post("/optimize", response_model=OptimizeResponse)(optimize_code)
+    if not verify_only:
+        application.post("/optimize", response_model=OptimizeResponse)(optimize_code)
 
     # Phase 2B: when the Electron-launched backend enforces per-user isolation
     # (TASKPILOT_LOCAL_AUTHZ=enforce), every organizer and converter endpoint except the
@@ -176,8 +189,9 @@ def _build_desktop_app(settings) -> FastAPI:
     # Mount Isolated File Converter Router
     application.include_router(conversion_router, dependencies=desktop_user)
 
-    # Mount Cloud Authentication Router
-    application.include_router(auth_router, prefix="/api/auth", tags=["Authentication"])
+    # Mount Cloud Authentication Router (development desktop only: it issues tokens)
+    if not verify_only:
+        application.include_router(auth_router, prefix="/api/auth", tags=["Authentication"])
 
     # Phase 2A: explicit legacy local history claim (desktop)
     application.include_router(local_data_router)

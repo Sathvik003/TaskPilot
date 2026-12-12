@@ -41,7 +41,22 @@ function createPythonBackendSpec(config, baseEnv = process.env) {
       // Phase 2B: the desktop backend always enforces per-user data isolation. Set after
       // the inherited environment, so nothing inherited can switch it off.
       TASKPILOT_LOCAL_AUTHZ: 'enforce',
+      // Phase 4: how the local backend checks the signed-in user, from the desktop config
+      // only (also set after the inherited environment).
+      ...desktopAuthEnv(config),
     },
+  };
+}
+
+/** verify_only: public issuer and JWKS address only (never a key); the local AI optimizer
+ *  is not used, so no AI key is passed through either. */
+function desktopAuthEnv(config) {
+  if (config.desktopAuthMode !== 'verify_only') return { TASKPILOT_DESKTOP_AUTH_MODE: 'local' };
+  return {
+    TASKPILOT_DESKTOP_AUTH_MODE: 'verify_only',
+    TASKPILOT_AUTH_ISSUER: config.tokenIssuer,
+    TASKPILOT_AUTH_JWKS_URL: config.jwksUrl,
+    GEMINI_API_KEY: '',
   };
 }
 

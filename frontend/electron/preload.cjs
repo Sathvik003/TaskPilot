@@ -66,12 +66,25 @@ const auth = Object.freeze({
   },
 });
 
+// Phase 4: the Code Optimizer. In the installed app the main process calls the TaskPilot
+// service with the signed-in session; in development it answers { mode: 'local' } and the
+// page uses the local backend. Only the code, language and context are sent.
+const optimizer = Object.freeze({
+  run: (payload) =>
+    ipcRenderer.invoke('taskpilot:optimizer:run', {
+      code: asText(payload?.code),
+      language: asText(payload?.language),
+      context: asText(payload?.context),
+    }),
+});
+
 const electronAPI = Object.freeze({
   openPath: (filePath) => ipcRenderer.invoke('taskpilot:open-path', asText(filePath)),
   selectFiles: () => ipcRenderer.invoke('taskpilot:select-files'),
   getClipboardFiles: () => ipcRenderer.invoke('taskpilot:get-clipboard-files'),
   saveFileAs: (sourcePath) => ipcRenderer.invoke('taskpilot:save-file-as', asText(sourcePath)),
   auth,
+  optimizer,
 });
 
 contextBridge.exposeInMainWorld('electronAPI', electronAPI);

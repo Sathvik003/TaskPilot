@@ -705,6 +705,17 @@ class AuthManager {
     return { ok: true };
   }
 
+  /**
+   * Phase 4: runs `fn(accessToken)` for a TaskPilot API call made by the MAIN process (the
+   * desktop Code Optimizer), with the same rules as account calls: a fresh online access
+   * token (refreshed when about to expire), one refresh-and-retry after a 401, and
+   * user-safe errors. Never uses the offline lease; the token never leaves this process.
+   */
+  withAccessToken(fn) {
+    if (typeof fn !== 'function') return Promise.reject(new TypeError('fn must be a function'));
+    return this.#withAccess(fn);
+  }
+
   async capabilities() {
     try {
       return pick(await this.#cloud.get('/capabilities'), CAPABILITY_FIELDS);
