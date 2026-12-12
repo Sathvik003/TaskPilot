@@ -3,14 +3,17 @@
 # Build context: backend/ (see .dockerignore: an allow-list; .env, keys, databases and
 # backups are never sent to Docker).
 #
-#   docker build --target runtime -t taskpilot-api .
-#   docker build --target test    -t taskpilot-api-test .   # adds test deps + PostgreSQL
+#   docker build -t taskpilot-api .                       # production image (last stage)
+#   docker build --target test -t taskpilot-api-test .    # adds test deps + PostgreSQL
+#
+# The production stage is deliberately LAST: a builder that selects no target (Render has
+# no build-target setting) gets the production image, never the test image.
 #
 # All configuration (secrets included) comes from the platform's environment at runtime;
 # nothing secret is baked into the image. TASKPILOT_ENV defaults to production, so the
 # container refuses to start until a complete production configuration is supplied.
 
-FROM python:3.14-slim AS runtime
+FROM python:3.14-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -38,7 +41,7 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Application code stays root-owned and read-only for the runtime user.
-COPY main.py optimizer_service.py security_headers.py ./
+COPY main.py optimizer_service.py security_headers.py db_migrations.py ./
 COPY auth ./auth
 COPY cloud ./cloud
 COPY conversion ./conversion
@@ -65,7 +68,7 @@ CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port \"${PORT:-10000}\"
 
 # ── Test image: same runtime plus test dependencies and a PostgreSQL server for
 #    throw-away clusters. Never deployed.
-FROM runtime AS test
+FROM base AS test
 USER root
 RUN apt-get update \
  && apt-get install -y --no-install-recommends postgresql \
@@ -83,3 +86,8 @@ ENV TASKPILOT_ENV=test \
     TASKPILOT_CLOUD_STORAGE_DIR=/tmp/taskpilot_cloud_jobs
 USER taskpilot
 CMD ["python", "-m", "unittest", "-v"]
+
+
+# ── Production image: identical to `base` (non-root user, read-only code, health check,
+#    single uvicorn worker). Kept as the final stage so it is the default build.
+FROM base AS runtime

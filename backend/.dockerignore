@@ -6,6 +6,7 @@
 !main.py
 !optimizer_service.py
 !security_headers.py
+!db_migrations.py
 !auth/
 !cloud/
 !conversion/

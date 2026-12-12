@@ -601,8 +601,14 @@ def get_cloud_service() -> CloudService:
             cfg = load_cloud_settings(max_file_bytes=auth.web_max_file_bytes, max_batch_bytes=auth.web_max_batch_bytes,
                                       database_url=auth.database_url,
                                       auth_sqlite_path=None if auth.database_url else auth.resolve_sqlite_auth_path())
+            import db_migrations  # Phase 4: external mode checks the schema, never changes it
+
+            external = db_migrations.migrations_mode() == "external"
+            if external:
+                db_migrations.require_applied(cfg.database_url, db_migrations.REQUIRED_VERSIONS)
             repo = CloudJobRepository(sqlite_path=cfg.sqlite_path, database_url=cfg.database_url)
-            repo.apply_migrations()
+            if not external:
+                repo.apply_migrations()
             svc = CloudService(settings=cfg, repo=repo)
             svc.sweep()
             svc.start_sweeper()

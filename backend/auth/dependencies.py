@@ -43,11 +43,19 @@ def build_auth_service(
     cfg.validate_for_startup()
 
     if repo is None:
+        # Phase 4: in a deployment the schema is migrated once by the pre-deploy step
+        # (TASKPILOT_DB_MIGRATIONS=external); the service only checks it. Default unchanged.
+        import db_migrations
+
+        external = db_migrations.migrations_mode() == "external"
+        if external:
+            db_migrations.require_applied(cfg.database_url, (db_migrations.AUTH_VERSION,))
         if cfg.database_url:
             repo = PostgresAuthRepository(cfg.database_url)
         else:
             repo = SQLiteAuthRepository(cfg.resolve_sqlite_auth_path())
-        repo.apply_migrations()
+        if not external:
+            repo.apply_migrations()
 
     email_impl = email_provider or build_email_provider(cfg)
     key_mgr = EdDSAKeyManager(cfg)
