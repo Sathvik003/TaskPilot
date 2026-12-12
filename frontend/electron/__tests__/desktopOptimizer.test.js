@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const { PRODUCTION_API_ORIGIN, TOKEN_ISSUER, resolveDesktopConfig } = require('../config.cjs');
-const { createPythonBackendSpec } = require('../backendSupervisor.cjs');
+const { createBackendSpec, createPythonBackendSpec } = require('../backendSupervisor.cjs');
 const { AuthManager } = require('../auth/authManager.cjs');
 const { CloudHttpError, CloudNetworkError } = require('../auth/cloudClient.cjs');
 const { MESSAGES, createOptimizerClient, validateOptimizeInput } = require('../auth/optimizerClient.cjs');
@@ -37,16 +37,19 @@ const {
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const electronDir = path.resolve('C:\\repo\\frontend\\electron');
+// Phase 4 Step 6: a packaged config also needs the install's resources folder.
+const installed = { resourcesPath: 'C:\\Program Files\\TaskPilot\\resources', localAppData: 'C:\\Users\\u\\AppData\\Local' };
 const T0 = Date.UTC(2026, 11, 12, 10, 0, 0);
 
 // ── config ────────────────────────────────────────────────────────────────
 describe('desktop profile', () => {
+
   it('a packaged app always uses the production API and the verify-only backend', () => {
     const hostile = {
       TASKPILOT_AUTH_API_BASE: 'https://evil.example.com',
       TASKPILOT_DESKTOP_AUTH_MODE: 'local',
     };
-    const cfg = resolveDesktopConfig(hostile, { electronDir, packaged: true });
+    const cfg = resolveDesktopConfig(hostile, { electronDir, packaged: true, ...installed });
     expect(cfg.profile).toBe('production');
     expect(cfg.authApiBase).toBe(PRODUCTION_API_ORIGIN);
     expect(cfg.authApiBase).toBe('https://api.taskpilot.com');
@@ -85,14 +88,15 @@ describe('backend launch environment', () => {
   const base = { python: 'p', runnerScript: 'r', backendDir: 'b', port: 8123 };
 
   it('verify_only: public issuer and JWKS address only, overriding anything inherited', () => {
-    const cfg = resolveDesktopConfig({}, { electronDir, packaged: true });
+    const cfg = resolveDesktopConfig({}, { electronDir, packaged: true, ...installed });
     const inherited = {
       TASKPILOT_DESKTOP_AUTH_MODE: 'local',
       TASKPILOT_AUTH_ISSUER: 'https://evil.example.com',
       TASKPILOT_AUTH_JWKS_URL: 'https://evil.example.com/jwks',
       GEMINI_API_KEY: 'inherited-ai-key',
     };
-    const env = createPythonBackendSpec({ ...base, ...cfg }, inherited).env;
+    // Phase 4 Step 6: the installed app starts the bundled (frozen) backend.
+    const env = createBackendSpec(cfg, inherited).env;
     expect(env).toMatchObject({
       TASKPILOT_DESKTOP_AUTH_MODE: 'verify_only',
       TASKPILOT_AUTH_ISSUER: 'https://api.taskpilot.com',

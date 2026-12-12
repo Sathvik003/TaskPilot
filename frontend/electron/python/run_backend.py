@@ -366,6 +366,36 @@ class Controller:
         self.begin_shutdown("stdin_closed", final=True)
 
 
+def take_control_stdin():
+    """Returns a private stream for the control channel and detaches the process's stdin.
+
+    Windows serialises synchronous I/O on one file object: while the control thread is
+    blocked reading the stdin pipe, any other thread that touches the same handle (for
+    example a native library probing the standard handles while its DLL loads, as numpy
+    does when the converter first imports it) blocks until Electron writes the next line,
+    which hangs that request. So the control thread reads from a duplicate of the pipe, and
+    fd 0 / the process's standard input handle are pointed at NUL for everybody else.
+    Elsewhere (or if anything fails) the plain stdin is used, as before.
+    """
+    if os.name != "nt":
+        return sys.stdin
+    try:
+        import ctypes
+        import msvcrt
+
+        control = os.fdopen(os.dup(sys.stdin.fileno()), "r", encoding="utf-8", errors="replace")
+        null_fd = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(null_fd, 0)
+        finally:
+            os.close(null_fd)
+        std_input_handle = ctypes.c_ulong(-10 & 0xFFFFFFFF)  # STD_INPUT_HANDLE
+        ctypes.windll.kernel32.SetStdHandle(std_input_handle, ctypes.c_void_p(msvcrt.get_osfhandle(0)))
+        return control
+    except (OSError, ValueError, AttributeError):
+        return sys.stdin
+
+
 def wait_for_jobs(
     job_probe: Callable[[], List[str]] = active_job_kinds,
     *,
@@ -393,10 +423,16 @@ def main() -> int:
             pass
 
     port = parse_port(os.environ.get("TASKPILOT_BACKEND_PORT"))
-    app_ref = parse_app_ref(os.environ.get("TASKPILOT_BACKEND_APP"))
-    backend_dir = os.getcwd()
-    if backend_dir not in sys.path:
-        sys.path.insert(0, backend_dir)
+    if getattr(sys, "frozen", False):
+        # Phase 4 Step 6: the installed backend (PyInstaller) always serves the bundled
+        # main:app and imports only bundled code: no app override, nothing from the working
+        # directory.
+        app_ref = DEFAULT_APP
+    else:
+        app_ref = parse_app_ref(os.environ.get("TASKPILOT_BACKEND_APP"))
+        backend_dir = os.getcwd()
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
 
     import uvicorn  # imported after sys.path is set up
     from uvicorn.importer import import_from_string
@@ -418,7 +454,10 @@ def main() -> int:
     install_access_log_redaction()
     server = uvicorn.Server(config)
     controller = Controller(server, gate)
-    threading.Thread(target=controller.run_reader, name=CONTROL_THREAD_NAME, daemon=True).start()
+    control_stream = take_control_stdin()
+    threading.Thread(
+        target=controller.run_reader, args=(control_stream,), name=CONTROL_THREAD_NAME, daemon=True
+    ).start()
 
     emit({"type": "starting", "host": HOST, "port": port})
     server.run()

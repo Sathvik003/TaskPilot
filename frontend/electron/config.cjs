@@ -8,6 +8,7 @@
  */
 const path = require('node:path');
 const { parseAuthBaseUrl } = require('./auth/cloudClient.cjs');
+const { APP_ORIGIN } = require('./origins.cjs');
 
 const BACKEND_HOST = '127.0.0.1';
 const DEFAULT_BACKEND_PORT = 8000;
@@ -65,8 +66,103 @@ function parseDesktopAuthMode(raw) {
   return mode;
 }
 
-function resolveDesktopConfig(env = process.env, { electronDir = __dirname, packaged = false } = {}) {
-  const production = packaged === true;
+/**
+ * Phase 4 Step 6: the installed app.
+ *
+ * Everything that decides what runs and where it talks to is fixed here for a packaged
+ * build; no environment variable can change the renderer URL, the API origin, the backend
+ * executable or the port:
+ *   renderer  app://taskpilot (built files from the app package, see appProtocol.cjs)
+ *   backend   <resources>\backend\taskpilot-backend\taskpilot-backend.exe (PyInstaller)
+ *   port      8000 on 127.0.0.1
+ *   API       https://api.taskpilot.com, verify-only
+ *   data      %LOCALAPPDATA%\TaskPilot\data (history, conversions, backups), outside the
+ *             install folder, so updates and uninstall never touch it.
+ *
+ * Build profile (baked into the app package at build time, never read from the
+ * environment): "production" (the default) or "test". A test build is a separate
+ * installer for automated end-to-end checks only: it talks to a fake TaskPilot API on
+ * this computer (an http loopback origin) instead of the production API, and keeps all
+ * of its data below one test folder (TASKPILOT_TEST_ROOT, honoured only by test builds).
+ */
+const PACKAGED_BACKEND_DIRNAME = 'taskpilot-backend';
+const PACKAGED_BACKEND_EXE = 'taskpilot-backend.exe';
+const BUILD_PROFILES = new Set(['production', 'test']);
+
+function parseBuildInfo(raw) {
+  const info = raw && typeof raw === 'object' ? raw : {};
+  const profile = info.profile === undefined ? 'production' : info.profile;
+  if (!BUILD_PROFILES.has(profile)) throw new Error('Invalid TaskPilot build profile.');
+  if (profile === 'production') {
+    if (info.apiOrigin !== undefined && info.apiOrigin !== PRODUCTION_API_ORIGIN) {
+      throw new Error('A production build always uses the production TaskPilot API.');
+    }
+    return Object.freeze({ profile, apiOrigin: PRODUCTION_API_ORIGIN });
+  }
+  // Test builds: loopback http only, so a test installer can never point at a real server.
+  let url;
+  try {
+    url = new URL(String(info.apiOrigin));
+  } catch {
+    throw new Error('A test build needs a loopback apiOrigin.');
+  }
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.pathname !== '/' || url.search || url.username) {
+    throw new Error('A test build needs an apiOrigin of the form http://127.0.0.1:<port>.');
+  }
+  return Object.freeze({ profile, apiOrigin: url.origin });
+}
+
+function resolvePackagedConfig(env, { electronDir, resourcesPath, localAppData, buildInfo }) {
+  if (!resourcesPath || !path.isAbsolute(resourcesPath)) throw new Error('The installed app has no resources folder.');
+  const build = parseBuildInfo(buildInfo);
+  let testRoot = null;
+  if (build.profile === 'test') {
+    const raw = String(env.TASKPILOT_TEST_ROOT || '').trim();
+    if (!raw || !path.isAbsolute(raw)) throw new Error('A TaskPilot test build needs TASKPILOT_TEST_ROOT (an absolute folder).');
+    testRoot = path.resolve(raw);
+  }
+  const localBase = testRoot ? path.join(testRoot, 'LocalAppData') : localAppData;
+  if (!localBase || !path.isAbsolute(localBase)) throw new Error('Cannot find the local application data folder.');
+  const frontendDir = path.resolve(electronDir, '..');
+  const backendDir = path.join(resourcesPath, 'backend', PACKAGED_BACKEND_DIRNAME);
+  const port = DEFAULT_BACKEND_PORT;
+  const backendOrigin = `http://${BACKEND_HOST}:${port}`;
+  const authApiBase = build.apiOrigin;
+  const dataDir = path.join(localBase, 'TaskPilot', 'data');
+  return Object.freeze({
+    profile: 'production',
+    buildProfile: build.profile,
+    packaged: true,
+    desktopAuthMode: 'verify_only',
+    tokenIssuer: TOKEN_ISSUER,
+    jwksUrl: `${authApiBase}/api/auth/jwks`,
+    optimizerMode: 'remote',
+    frontendDir,
+    distDir: path.join(frontendDir, 'dist'),
+    backendDir,
+    backendKind: 'frozen',
+    backendExecutable: path.join(backendDir, PACKAGED_BACKEND_EXE),
+    python: null,
+    runnerScript: null,
+    preloadScript: path.join(electronDir, 'preload.cjs'),
+    host: BACKEND_HOST,
+    port,
+    backendOrigin,
+    authApiBase,
+    rendererUrl: `${APP_ORIGIN}/index.html`,
+    rendererOrigin: APP_ORIGIN,
+    localAppData: localBase,
+    dataDir,
+    testRoot,
+    userDataDir: testRoot ? path.join(testRoot, 'RoamingAppData', 'TaskPilot') : null,
+  });
+}
+
+function resolveDesktopConfig(
+  env = process.env,
+  { electronDir = __dirname, packaged = false, resourcesPath = null, localAppData = null, buildInfo = null } = {},
+) {
+  if (packaged === true) return resolvePackagedConfig(env, { electronDir, resourcesPath, localAppData, buildInfo });
   const frontendDir = path.resolve(electronDir, '..');
   const backendDir = path.resolve(env.TASKPILOT_BACKEND_DIR || path.join(frontendDir, '..', 'backend'));
   const python = path.resolve(env.TASKPILOT_PYTHON || path.join(backendDir, 'venv', 'Scripts', 'python.exe'));
@@ -75,14 +171,15 @@ function resolveDesktopConfig(env = process.env, { electronDir = __dirname, pack
   const backendOrigin = `http://${BACKEND_HOST}:${port}`;
   // Phase 1D-2: where the cloud auth API lives. Development default: the local backend
   // (it mounts /api/auth). https is required for anything not on this computer.
-  // Phase 4: a packaged app always uses the production API; the environment cannot change it.
-  const authApiBase = production ? PRODUCTION_API_ORIGIN : parseAuthBaseUrl(env.TASKPILOT_AUTH_API_BASE || backendOrigin);
-  const desktopAuthMode = production ? 'verify_only' : parseDesktopAuthMode(env.TASKPILOT_DESKTOP_AUTH_MODE);
+  const authApiBase = parseAuthBaseUrl(env.TASKPILOT_AUTH_API_BASE || backendOrigin);
+  const desktopAuthMode = parseDesktopAuthMode(env.TASKPILOT_DESKTOP_AUTH_MODE);
   if (desktopAuthMode === 'verify_only' && authApiBase === backendOrigin) {
     throw new Error('verify_only needs TASKPILOT_AUTH_API_BASE to point at a TaskPilot API other than the local backend.');
   }
   return Object.freeze({
-    profile: production ? 'production' : 'development',
+    profile: 'development',
+    buildProfile: 'development',
+    packaged: false,
     desktopAuthMode,
     tokenIssuer: TOKEN_ISSUER,
     jwksUrl: `${authApiBase}/api/auth/jwks`,
@@ -90,7 +187,10 @@ function resolveDesktopConfig(env = process.env, { electronDir = __dirname, pack
     // verify_only mode, the local backend's /optimize otherwise.
     optimizerMode: desktopAuthMode === 'verify_only' ? 'remote' : 'local',
     frontendDir,
+    distDir: null,
     backendDir,
+    backendKind: 'python',
+    backendExecutable: null,
     python,
     runnerScript: path.join(electronDir, 'python', 'run_backend.py'),
     preloadScript: path.join(electronDir, 'preload.cjs'),
@@ -100,6 +200,10 @@ function resolveDesktopConfig(env = process.env, { electronDir = __dirname, pack
     authApiBase,
     rendererUrl,
     rendererOrigin: new URL(rendererUrl).origin,
+    localAppData: null,
+    dataDir: null, // development keeps the existing backend-folder databases
+    testRoot: null,
+    userDataDir: null,
   });
 }
 
@@ -107,6 +211,8 @@ module.exports = {
   BACKEND_HOST,
   DEFAULT_BACKEND_PORT,
   DEFAULT_RENDERER_URL,
+  PACKAGED_BACKEND_EXE,
+  parseBuildInfo,
   PRODUCTION_API_ORIGIN,
   TOKEN_ISSUER,
   parseDesktopAuthMode,

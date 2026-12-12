@@ -65,7 +65,7 @@ def _history_path(db_path: Optional[str]) -> str:
 def _conversion_path(db_path: Optional[str]) -> str:
     from conversion.conversion_service import DEFAULT_CONVERSION_DB_PATH
 
-    return os.path.abspath(db_path or DEFAULT_CONVERSION_DB_PATH)
+    return os.path.abspath(db_path or os.environ.get("TASKPILOT_CONVERSION_DB_PATH") or DEFAULT_CONVERSION_DB_PATH)
 
 
 def _prepare(history_db: str, conversion_db: str) -> sqlite3.Connection:

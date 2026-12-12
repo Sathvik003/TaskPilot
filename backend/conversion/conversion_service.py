@@ -168,7 +168,7 @@ def get_conversion_capabilities(desktop_override: Optional[str] = None) -> Conve
 # ---------------------------------------------------------------------------
 
 def _get_conv_db(db_path: Optional[str] = None) -> sqlite3.Connection:
-    target = db_path or DEFAULT_CONVERSION_DB_PATH
+    target = db_path or os.environ.get("TASKPILOT_CONVERSION_DB_PATH") or DEFAULT_CONVERSION_DB_PATH
     parent = os.path.dirname(os.path.abspath(target))
     if parent:
         os.makedirs(parent, exist_ok=True)

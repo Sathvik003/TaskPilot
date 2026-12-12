@@ -9,6 +9,8 @@
  * - Content-Security-Policy added to the app's documents.
  */
 
+const { APP_ORIGIN, hasOrigin, urlOrigin } = require('./origins.cjs');
+
 /** Explicitly approved external HTTPS destinations (exact origins). Empty in Phase 1D-1. */
 const APPROVED_EXTERNAL_ORIGINS = Object.freeze([]);
 
@@ -35,11 +37,7 @@ function secureWebPreferences(preloadPath) {
 }
 
 function originOf(url) {
-  try {
-    return new URL(url).origin;
-  } catch {
-    return null;
-  }
+  return urlOrigin(url); // app://taskpilot aware (Node's URL gives "null" for app:)
 }
 
 /** 'allow' | 'google-signin' | 'deny' for a main-window navigation. */
@@ -50,7 +48,7 @@ function classifyNavigation(url, { rendererOrigin }) {
   } catch {
     return 'deny';
   }
-  if (parsed.origin === rendererOrigin) return 'allow';
+  if (hasOrigin(url, rendererOrigin)) return 'allow';
   if (parsed.protocol === 'https:' && GOOGLE_SIGNIN_HOSTS.has(parsed.hostname)) return 'google-signin';
   return 'deny';
 }
@@ -67,6 +65,7 @@ function isApprovedExternalUrl(url, approvedOrigins = APPROVED_EXTERNAL_ORIGINS)
 }
 
 function buildContentSecurityPolicy({ rendererOrigin, backendOrigin }) {
+  if (rendererOrigin === APP_ORIGIN) return buildProductionContentSecurityPolicy({ backendOrigin });
   const hmr = rendererOrigin.replace(/^http/, 'ws'); // Vite hot reload (dev server)
   return [
     "default-src 'self'",
@@ -79,6 +78,32 @@ function buildContentSecurityPolicy({ rendererOrigin, backendOrigin }) {
     `connect-src 'self' ${backendOrigin} ${hmr}`,
     `frame-src 'self' blob: ${backendOrigin}`,
     "worker-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; ');
+}
+
+/**
+ * Phase 4 Step 6: the installed app (app://taskpilot). No inline or eval'd script, no dev
+ * server, no websocket. The page talks only to its own origin and the local backend (the
+ * TaskPilot API is called by the main process, never by the page). Inline styles stay
+ * allowed: React style attributes and the converter's document preview use them.
+ */
+function buildProductionContentSecurityPolicy({ backendOrigin }) {
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "script-src-attr 'none'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    `img-src 'self' data: blob: ${backendOrigin}`,
+    `media-src 'self' blob: ${backendOrigin}`,
+    `connect-src 'self' ${backendOrigin}`,
+    `frame-src 'self' blob: ${backendOrigin}`,
+    "worker-src 'self' blob:",
+    "manifest-src 'self'",
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
@@ -99,6 +124,8 @@ function applySessionSecurity(session, { rendererOrigin, backendOrigin }) {
     isPermissionAllowed(permission, requestingOrigin, rendererOrigin),
   );
   const csp = buildContentSecurityPolicy({ rendererOrigin, backendOrigin });
+  // app:// responses never reach webRequest: the protocol handler sets the CSP itself.
+  if (rendererOrigin === APP_ORIGIN) return csp;
   session.webRequest.onHeadersReceived({ urls: [`${rendererOrigin}/*`] }, (details, callback) => {
     if (details.resourceType !== 'mainFrame' && details.resourceType !== 'subFrame') {
       callback({});
@@ -138,6 +165,7 @@ module.exports = {
   APPROVED_EXTERNAL_ORIGINS,
   applySessionSecurity,
   buildContentSecurityPolicy,
+  buildProductionContentSecurityPolicy,
   classifyNavigation,
   hardenWebContents,
   isApprovedExternalUrl,

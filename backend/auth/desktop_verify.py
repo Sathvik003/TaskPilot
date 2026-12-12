@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -84,7 +85,15 @@ class VerificationUnavailable(TokenRejected):
     """No usable keys: verification cannot be established, so the token is rejected."""
 
 
+def packaged_build() -> bool:
+    """True in the PyInstaller-built backend of the installed app."""
+    return bool(getattr(sys, "frozen", False))
+
+
 def desktop_auth_mode() -> str:
+    if packaged_build():
+        # The installed app never issues tokens: verify-only cannot be switched off.
+        return MODE_VERIFY_ONLY
     mode = (os.environ.get(MODE_ENV) or MODE_LOCAL).strip().lower()
     if mode not in _MODES:
         raise RuntimeError(f"{MODE_ENV} must be one of: {', '.join(_MODES)}.")

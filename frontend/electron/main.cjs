@@ -9,19 +9,23 @@
  *           cannot be confirmed.
  * Sign-in:  (Phase 1D-2) electron/auth/ — the session manager lives in this process; the
  *           window only sees status through window.electronAPI.auth.
- * Not here yet: packaging.
+ * Installed app: (Phase 4 Step 6) the interface is served from the app package over
+ *           app://taskpilot (appProtocol.cjs) and the backend is the bundled PyInstaller
+ *           build; config.cjs fixes every address and path for a packaged build.
  */
 const fs = require('node:fs');
 const path = require('node:path');
-const { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, session, shell } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, protocol, safeStorage, session, shell } = require('electron');
 
 const { resolveDesktopConfig } = require('./config.cjs');
-const { BackendSupervisor, createPythonBackendSpec } = require('./backendSupervisor.cjs');
+const { BackendSupervisor, createBackendSpec } = require('./backendSupervisor.cjs');
+const { installAppProtocol, registerAppScheme } = require('./appProtocol.cjs');
 const { runQuitFlow } = require('./shutdownCoordinator.cjs');
 const { createRequestTracker } = require('./requestTracker.cjs');
 const {
   APPROVED_EXTERNAL_ORIGINS,
   applySessionSecurity,
+  buildContentSecurityPolicy,
   hardenWebContents,
   isApprovedExternalUrl,
   secureWebPreferences,
@@ -37,6 +41,43 @@ const { attachLocalApiIdentity } = require('./auth/localApiIdentity.cjs');
 
 app.setName('TaskPilot');
 app.enableSandbox();
+// app:// must be registered as a privileged (standard, secure) scheme before 'ready'.
+registerAppScheme(protocol);
+
+/** Build profile baked into the installed app's package.json (never from the environment). */
+function readBuildInfo() {
+  if (!app.isPackaged) return null;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+    return pkg.taskpilotBuild || null;
+  } catch {
+    return null;
+  }
+}
+
+// Resolved before anything else: a test build moves its user-data folder (and therefore the
+// single-instance lock) below its test folder.
+let config = null;
+let configError = null;
+try {
+  config = resolveDesktopConfig(process.env, {
+    packaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    // %LOCALAPPDATA% from the Windows known folder (sibling of Roaming), not from the environment.
+    localAppData: path.join(path.dirname(app.getPath('appData')), 'Local'),
+    buildInfo: readBuildInfo(),
+  });
+} catch (err) {
+  configError = err;
+}
+if (config && config.userDataDir) app.setPath('userData', config.userDataDir);
+if (config && config.packaged) {
+  app.setAppUserModelId('com.taskpilot.desktop');
+  if (config.buildProfile === 'production' && (app.commandLine.hasSwitch('remote-debugging-port') || app.commandLine.hasSwitch('remote-debugging-pipe'))) {
+    // The installed app never runs with a debugging endpoint open.
+    app.exit(1);
+  }
+}
 
 if (!app.requestSingleInstanceLock()) {
   // Another TaskPilot window already owns the backend: never start a second one.
@@ -48,7 +89,6 @@ let mainWindow = null;
 let supervisor = null;
 let requestTracker = null;
 let authManager = null;
-let config = null;
 let quitState = 'idle'; // idle | running | done
 let logStream = null;
 const baseTitle = 'TaskPilot';
@@ -205,6 +245,16 @@ async function startBackend() {
     await supervisor.start();
     return;
   }
+  if (portState === 'taskpilot' && config.packaged) {
+    // The installed app only ever uses the backend it started itself: a backend started some
+    // other way may run a different (e.g. development, token-issuing) configuration.
+    const err = new Error(
+      `Another TaskPilot backend is already running on ${supervisor.origin}, so the installed app cannot start its own. ` +
+        'Close the other TaskPilot (or the manually started backend) and start TaskPilot again.',
+    );
+    err.code = 'PORT_IN_USE';
+    throw err;
+  }
   if (portState === 'taskpilot') {
     const { response } = await dialog.showMessageBox({
       type: 'question',
@@ -244,7 +294,7 @@ function createWindow() {
     title: baseTitle,
     backgroundColor: '#F5F5F2',
     autoHideMenuBar: true,
-    webPreferences: secureWebPreferences(config.preloadScript),
+    webPreferences: { ...secureWebPreferences(config.preloadScript), devTools: config.buildProfile !== 'production' },
   });
   mainWindow.once('ready-to-show', () => mainWindow.show());
   mainWindow.on('page-title-updated', (event) => event.preventDefault());
@@ -281,15 +331,16 @@ async function onBlockedNavigation(kind) {
 }
 
 async function main() {
-  try {
-    // Phase 4: a packaged app always runs the production profile (fixed API, verify-only backend).
-    config = resolveDesktopConfig(process.env, { packaged: app.isPackaged });
-  } catch (err) {
-    fatal('TaskPilot cannot start', err.message);
+  // Phase 4: a packaged app always runs the production profile (fixed API, verify-only backend).
+  if (configError || !config) {
+    fatal('TaskPilot cannot start', configError ? configError.message : 'Configuration missing.');
     return;
   }
 
   applySessionSecurity(session.defaultSession, config);
+  if (config.packaged) {
+    installAppProtocol(protocol, { distDir: config.distDir, csp: buildContentSecurityPolicy(config) });
+  }
   app.on('web-contents-created', (_event, contents) => {
     hardenWebContents(
       contents,
@@ -305,7 +356,7 @@ async function main() {
 
   const logFile = openBackendLog();
   supervisor = new BackendSupervisor({
-    spec: createPythonBackendSpec(config),
+    spec: createBackendSpec(config),
     port: config.port,
     logStream,
   });
@@ -334,7 +385,7 @@ async function main() {
   }
   if (quitState === 'done') return;
 
-  if (!(await isRendererReachable(config.rendererUrl))) {
+  if (!config.packaged && !(await isRendererReachable(config.rendererUrl))) {
     // Nothing is running in the backend yet, so stopping it here is safe.
     await supervisor.requestShutdown({ timeoutMs: 10_000 });
     fatal(
@@ -359,7 +410,7 @@ async function main() {
   startAuth(isTrustedSender);
 
   createWindow();
-  log(`ready: backend ${supervisor.mode} at ${config.backendOrigin}, window ${config.rendererOrigin}`);
+  log(`ready (${config.buildProfile}): backend ${supervisor.mode} at ${config.backendOrigin}, window ${config.rendererOrigin}`);
 }
 
 /** Phase 1D-2: desktop sign-in. Secrets stay in this process (see electron/auth/). */

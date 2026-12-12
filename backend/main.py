@@ -24,6 +24,8 @@ def build_app(settings=_AUTH_SETTINGS) -> FastAPI:
     cloud: authentication, /api/cloud (uploaded-file processing) and /api/optimize only;
            no route can reach the server's own filesystem paths.
     """
+    if desktop_verify.packaged_build() and settings.runtime_mode != "desktop":
+        raise RuntimeError("The packaged TaskPilot backend runs only in desktop mode.")
     if settings.runtime_mode == "cloud":
         return _build_cloud_app(settings)
     return _build_desktop_app(settings)

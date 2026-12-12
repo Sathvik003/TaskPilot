@@ -8,6 +8,7 @@
  * app's own origin; anything else is rejected before the handler runs.
  */
 const path = require('node:path');
+const { hasOrigin } = require('./origins.cjs');
 
 const CHANNELS = Object.freeze({
   openPath: 'taskpilot:open-path',
@@ -60,11 +61,7 @@ function createSenderValidator({ getMainWindow, rendererOrigin }) {
     if (!win || win.isDestroyed() || !event || event.sender !== win.webContents) return false;
     const frame = event.senderFrame;
     if (!frame || frame !== event.sender.mainFrame) return false; // no iframes
-    try {
-      return new URL(frame.url).origin === rendererOrigin;
-    } catch {
-      return false;
-    }
+    return hasOrigin(frame.url, rendererOrigin); // app://taskpilot aware
   };
 }
 

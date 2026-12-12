@@ -10,6 +10,7 @@
 const { EventEmitter } = require('node:events');
 const childProcess = require('node:child_process');
 const fs = require('node:fs');
+const path = require('node:path');
 const net = require('node:net');
 const readline = require('node:readline');
 
@@ -27,6 +28,67 @@ class BackendError extends Error {
 }
 
 /** Command used to launch the real backend. The port travels in the environment. */
+/**
+ * Phase 4 Step 6: the installed app's backend (PyInstaller one-folder build) gets a clean
+ * environment, not the user's: only the Windows variables it needs to find the user's own
+ * folders and system paths. Nothing inherited (PYTHON*, TASKPILOT_*, proxy, key or
+ * database variables) can reconfigure it; every TaskPilot setting is fixed below.
+ */
+const PACKAGED_ENV_ALLOWLIST = Object.freeze([
+  'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'OS',
+  'TEMP', 'TMP', 'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'COMPUTERNAME', 'HOMEDRIVE', 'HOMEPATH',
+  'APPDATA', 'LOCALAPPDATA', 'PUBLIC', 'ProgramData', 'ALLUSERSPROFILE',
+  'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'CommonProgramFiles', 'CommonProgramFiles(x86)',
+  'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
+  'OneDrive', 'OneDriveConsumer', 'OneDriveCommercial',
+]);
+
+function packagedBaseEnv(baseEnv) {
+  const wanted = new Map(PACKAGED_ENV_ALLOWLIST.map((k) => [k.toUpperCase(), k]));
+  const env = {};
+  for (const [key, value] of Object.entries(baseEnv || {})) {
+    const name = wanted.get(key.toUpperCase());
+    if (name && typeof value === 'string' && value) env[name] = value;
+  }
+  const systemRoot = env.SystemRoot || env.windir || 'C:\\Windows';
+  env.PATH = `${systemRoot}\\System32;${systemRoot}`; // never the user's PATH
+  return env;
+}
+
+function createBackendSpec(config, baseEnv = process.env) {
+  return config.backendKind === 'frozen' ? createFrozenBackendSpec(config, baseEnv) : createPythonBackendSpec(config, baseEnv);
+}
+
+function createFrozenBackendSpec(config, baseEnv = process.env) {
+  if (!config.dataDir) throw new Error('The installed backend needs a data folder.');
+  const env = packagedBaseEnv(baseEnv);
+  if (config.localAppData) env.LOCALAPPDATA = config.localAppData; // test builds: below the test folder
+  return {
+    // Frozen interpreter: no command-line options, no script argument (the runner is built in).
+    command: config.backendExecutable,
+    args: [],
+    cwd: config.backendDir,
+    env: {
+      ...env,
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUTF8: '1',
+      TASKPILOT_RUNTIME_MODE: 'desktop',
+      TASKPILOT_ENV: 'production',
+      TASKPILOT_BACKEND_PORT: String(config.port),
+      TASKPILOT_LOCAL_AUTHZ: 'enforce',
+      // The window's origin is the only browser origin the backend accepts; the Host header
+      // must be this computer's loopback name.
+      CORS_ALLOWED_ORIGINS: config.rendererOrigin,
+      TRUSTED_HOSTS: '127.0.0.1,localhost',
+      // Local data lives outside the install folder.
+      TASKPILOT_DB_PATH: path.join(config.dataDir, 'taskpilot_history.db'),
+      TASKPILOT_CONVERSION_DB_PATH: path.join(config.dataDir, 'taskpilot_conversions.db'),
+      TASKPILOT_LOCAL_BACKUP_DIR: path.join(config.dataDir, 'backups'),
+      ...desktopAuthEnv(config),
+    },
+  };
+}
+
 function createPythonBackendSpec(config, baseEnv = process.env) {
   return {
     command: config.python,
@@ -424,6 +486,10 @@ function defaultKillTree(pid) {
 }
 
 module.exports = {
+  PACKAGED_ENV_ALLOWLIST,
+  createBackendSpec,
+  createFrozenBackendSpec,
+  packagedBaseEnv,
   BackendError,
   BackendSupervisor,
   CONTROL_PREFIX,

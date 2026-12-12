@@ -12,6 +12,7 @@
  * - The renderer never receives tokens, codes, the PKCE verifier, the onboarding token
  *   or lease contents: only AuthManager.getStatus() and public account/session data.
  */
+const { hasOrigin } = require('../origins.cjs');
 const { AuthUserError } = require('./authManager.cjs');
 
 const AUTH_CHANNELS = Object.freeze({
@@ -170,7 +171,7 @@ function forwardAuthStatus({ manager, getMainWindow, rendererOrigin }) {
     if (!win || win.isDestroyed()) return;
     const contents = win.webContents;
     try {
-      if (new URL(contents.getURL()).origin !== rendererOrigin) return;
+      if (!hasOrigin(contents.getURL(), rendererOrigin)) return;
     } catch {
       return;
     }

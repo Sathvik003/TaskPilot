@@ -14,6 +14,7 @@ This service:
 
 import os
 import re
+import sys
 import json
 import logging
 from pathlib import Path
@@ -28,7 +29,8 @@ logger = logging.getLogger("taskpilot.optimizer_service")
 
 # Reliable environment loading: resolve .env relative to this file's directory
 ENV_PATH = Path(__file__).resolve().parent / ".env"
-load_dotenv(dotenv_path=ENV_PATH)
+if not getattr(sys, "frozen", False):  # never in the packaged desktop backend
+    load_dotenv(dotenv_path=ENV_PATH)
 
 # Default fallback model if not explicitly configured in .env
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"

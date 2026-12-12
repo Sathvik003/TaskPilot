@@ -8,6 +8,7 @@ or requiring production credentials during local mock-email development or tests
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -18,7 +19,10 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 # The checkout root (backend/..). In the Docker image the backend sits directly below the
 # filesystem root (/app), so the backend folder itself is the protected tree there.
 REPO_ROOT = BACKEND_DIR.parent if BACKEND_DIR.parent != Path(BACKEND_DIR.anchor) else BACKEND_DIR
-load_dotenv(dotenv_path=BACKEND_DIR / ".env")
+# Phase 4: the packaged desktop backend (PyInstaller, sys.frozen) never reads a .env file;
+# its whole configuration comes from the Electron supervisor.
+if not getattr(sys, "frozen", False):
+    load_dotenv(dotenv_path=BACKEND_DIR / ".env")
 
 AUTH_SQLITE_FILENAME = "taskpilot_auth.sqlite3"
 
