@@ -12,10 +12,11 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Optional
 
+import jwt
 from fastapi import Depends, HTTPException, Request, status
 
 from .config import AuthSettings, load_auth_settings
-from .crypto import EdDSAKeyManager, verify_csrf_token
+from .crypto import CLOUD_UPLOAD_AUDIENCE, EdDSAKeyManager, verify_csrf_token
 from .db import AuthRepository, PostgresAuthRepository, SQLiteAuthRepository
 from .email_service import EmailProvider, build_email_provider
 from .google_oidc import DefaultGoogleOIDCVerifier, GoogleOIDCVerifier
@@ -29,7 +30,7 @@ _DEFAULT_AUTH_SERVICE: Optional[AuthService] = None
 class AuthenticatedPrincipal:
     user: dict
     session_id: str
-    auth_scheme: str  # 'web_cookie' | 'bearer_jwt'
+    auth_scheme: str  # 'web_cookie' | 'bearer_jwt' | 'cloud_upload'
 
 
 def build_auth_service(
@@ -49,13 +50,14 @@ def build_auth_service(
     cfg.validate_for_startup()
 
     if repo is None:
-        # Phase 4: in a deployment the schema is migrated once by the pre-deploy step
-        # (TASKPILOT_DB_MIGRATIONS=external); the service only checks it. Default unchanged.
+        # Phase 4: in a deployment the schema is migrated once, either by an operator before
+        # the deploy (TASKPILOT_DB_MIGRATIONS=external) or by the single instance at start-up
+        # under an advisory lock (=startup, Render Free); the service then checks it.
+        # Default (auto, desktop/local) unchanged.
         import db_migrations
 
-        external = db_migrations.migrations_mode() == "external"
-        if external:
-            db_migrations.require_applied(cfg.database_url, (db_migrations.AUTH_VERSION,))
+        # external: check only; startup: apply under the migration lock, then check.
+        external = db_migrations.prepare_schema(cfg.database_url, (db_migrations.AUTH_VERSION,))
         if cfg.database_url:
             repo = PostgresAuthRepository(cfg.database_url)
         else:
@@ -207,3 +209,45 @@ def require_csrf(
         )
     return principal
 
+
+def _unverified_audience(token: str) -> Optional[str]:
+    """Routing hint only: which verifier a bearer token is meant for. The token is then
+    fully verified (signature, issuer, audience, expiry) by that verifier."""
+    try:
+        aud = jwt.decode(token, options={"verify_signature": False}).get("aud")
+    except Exception:
+        return None
+    return aud if isinstance(aud, str) else None
+
+
+def require_cloud_upload_auth(
+    job_id: str,
+    request: Request,
+    svc: AuthService = Depends(get_auth_service),
+) -> AuthenticatedPrincipal:
+    """Authentication for PUT /api/cloud/jobs/{job_id}/files.
+
+    Either a job-scoped upload token (the web app uploads straight to the API host, so
+    large files never pass through the web host's proxy) or the normal session checks:
+    desktop bearer token, or web cookie + exact Origin + session-bound CSRF token.
+
+    An upload token is not an ambient credential (the browser never attaches it on its
+    own), so it needs no CSRF token; a present Origin must still be an allowed origin.
+    """
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+        if _unverified_audience(token) == CLOUD_UPLOAD_AUDIENCE:
+            origin = request.headers.get("origin")
+            if origin and not _origin_matches_allowlist(origin, svc.settings.cors_allowed_origins):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Origin not allowed.")
+            try:
+                user_row, session_id = svc.authenticate_cloud_upload_token(token, job_id=job_id)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Unauthorized: invalid or expired upload token.",
+                ) from exc
+            return AuthenticatedPrincipal(user=user_row, session_id=session_id, auth_scheme="cloud_upload")
+    principal = get_current_principal(request, svc)
+    return require_csrf(request, principal, svc)

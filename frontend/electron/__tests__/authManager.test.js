@@ -28,7 +28,7 @@ const {
 
 const T0 = Date.UTC(2026, 11, 6, 10, 0, 0);
 
-function setup({ storeOptions, routes = {}, start = T0 } = {}) {
+function setup({ storeOptions, routes = {}, start = T0, issuer } = {}) {
   const signer = createSigner();
   const clock = { now: start };
   const nowSeconds = () => Math.floor(clock.now / 1000);
@@ -51,6 +51,7 @@ function setup({ storeOptions, routes = {}, start = T0 } = {}) {
     now: () => clock.now,
     timers,
     deviceLabel: 'TaskPilot Desktop · Test',
+    ...(issuer ? { issuer } : {}),
   });
   const statuses = [];
   manager.subscribe((s) => statuses.push(s));
@@ -69,6 +70,29 @@ function expectNoSecrets(statuses, ...secrets) {
     for (const s of strings) expect(s.includes(secret)).toBe(false);
   }
 }
+
+describe('token issuer', () => {
+  const PROD = 'https://taskpilot-api.onrender.com';
+  const prodVerify = (signer, nowSeconds) => ({ body }) =>
+    sessionResponse(signer, { userId: body.email.split('@')[0], nowSeconds: nowSeconds(), leaseIss: PROD });
+
+  it('accepts offline leases from the configured issuer (production: the API origin)', async () => {
+    const ctx = setup({ issuer: PROD });
+    ctx.cloud.handlers['POST /desktop/otp/verify'] = prodVerify(ctx.signer, ctx.nowSeconds);
+    await signInWithOtp(ctx);
+    expect(ctx.manager.getStatus()).toMatchObject({ state: 'authenticated', mode: 'online' });
+    expect(ctx.store.record.lease).toBeTruthy(); // offline use is available
+  });
+
+  it('never keeps a lease from any other issuer (no offline use from it)', async () => {
+    const ctx = setup();
+    ctx.cloud.handlers['POST /desktop/otp/verify'] = prodVerify(ctx.signer, ctx.nowSeconds);
+    await signInWithOtp(ctx);
+    // The online session itself is the server's decision; the untrusted lease is dropped.
+    expect(ctx.store.record.lease).toBeNull();
+    expect(ctx.store.record.jwks).toBeNull();
+  });
+});
 
 describe('email one-time code sign-in', () => {
   it('signs in, keeps tokens out of the status, and persists only through the secure store', async () => {

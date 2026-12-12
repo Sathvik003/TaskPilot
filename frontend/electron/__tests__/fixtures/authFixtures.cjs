@@ -65,7 +65,7 @@ function makeUser(id = 'user-1', overrides = {}) {
 
 let tokenCounter = 0;
 /** A DesktopAuthResponse as the backend returns it, with unique token strings. */
-function sessionResponse(signer, { userId = 'user-1', sid = SID_A, nowSeconds, user } = {}) {
+function sessionResponse(signer, { userId = 'user-1', sid = SID_A, nowSeconds, user, leaseIss } = {}) {
   tokenCounter += 1;
   const n = tokenCounter;
   return {
@@ -73,7 +73,7 @@ function sessionResponse(signer, { userId = 'user-1', sid = SID_A, nowSeconds, u
     user: user || makeUser(userId),
     preferences: { reduced_motion: false, default_nav: 'dashboard', converter_shortcut: 'Ctrl+Shift+Space', sync_summary_enabled: false },
     access_jwt: signer.access({ sub: userId, sid, iatSeconds: nowSeconds }) + `#access${n}`.replace('#', ''),
-    desktop_offline_lease: signer.lease({ sub: userId, sid, iatSeconds: nowSeconds }),
+    desktop_offline_lease: signer.lease({ sub: userId, sid, iatSeconds: nowSeconds, ...(leaseIss ? { iss: leaseIss } : {}) }),
     refresh_token: `rt1.${sid}.REFRESH-SECRET-${n}-${'x'.repeat(20)}.mac`,
     token_type: 'Bearer',
     access_expires_in_seconds: 900,

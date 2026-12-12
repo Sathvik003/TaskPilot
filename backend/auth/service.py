@@ -17,6 +17,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .config import AuthSettings
 from .crypto import (
+    CLOUD_UPLOAD_AUDIENCE,
+    CLOUD_UPLOAD_TOKEN_USE,
     EdDSAKeyManager,
     compute_csrf_token,
     generate_numeric_otp,
@@ -193,12 +195,14 @@ class AuthService:
             email=str(user_row["email"]),
             session_id=session_id,
             ttl_seconds=self.settings.desktop_access_ttl_seconds,
+            issuer=self.settings.token_issuer,
         )
         offline_lease = self.key_manager.issue_desktop_offline_lease(
             user_id=str(user_row["id"]),
             email=str(user_row["email"]),
             session_id=session_id,
             ttl_seconds=self.settings.desktop_offline_lease_ttl_seconds,
+            issuer=self.settings.token_issuer,
         )
         self.repo.log_audit_event(
             user_id=str(user_row["id"]),
@@ -949,12 +953,14 @@ class AuthService:
             email=str(user_row["email"]),
             session_id=str(sess["id"]),
             ttl_seconds=self.settings.desktop_access_ttl_seconds,
+            issuer=self.settings.token_issuer,
         )
         offline_lease = self.key_manager.issue_desktop_offline_lease(
             user_id=str(user_row["id"]),
             email=str(user_row["email"]),
             session_id=str(sess["id"]),
             ttl_seconds=self.settings.desktop_offline_lease_ttl_seconds,
+            issuer=self.settings.token_issuer,
         )
         self.repo.log_audit_event(
             user_id=str(user_row["id"]),
@@ -1027,7 +1033,7 @@ class AuthService:
         return user_row, sess
 
     def authenticate_bearer_jwt(self, token: str) -> Tuple[Dict[str, Any], str]:
-        claims = self.key_manager.verify_jwt(token, audience="taskpilot-api")
+        claims = self.key_manager.verify_jwt(token, audience="taskpilot-api", issuer=self.settings.token_issuer)
         if claims.get("token_use") != "desktop_access":
             raise AuthenticationFailedError("Not a desktop access token.")
         # A revoked or expired session invalidates its access tokens immediately, not
@@ -1037,6 +1043,38 @@ class AuthService:
         if (
             not sess
             or sess.get("platform") != "desktop"
+            or sess.get("revoked_at") is not None
+            or str(sess.get("user_id")) != str(claims["sub"])
+            or sess["idle_expires_at"] <= now
+            or sess["max_expires_at"] <= now
+        ):
+            raise AuthenticationFailedError("Session is revoked or expired.")
+        user_row = self.repo.get_user_by_id(str(claims["sub"]))
+        if not user_row or user_row.get("status") != "active":
+            raise AuthenticationFailedError("Account unavailable.")
+        return user_row, str(claims["sid"])
+
+    def issue_cloud_upload_token(self, *, user_id: str, session_id: str, job_id: str) -> Dict[str, Any]:
+        """Job-scoped upload token for a signed-in web session (the caller has already
+        authenticated the session, passed CSRF checks and confirmed the job is the user's)."""
+        ttl = self.settings.cloud_upload_token_ttl_seconds
+        token = self.key_manager.issue_cloud_upload_token(
+            user_id=user_id, session_id=session_id, job_id=job_id, ttl_seconds=ttl,
+            issuer=self.settings.token_issuer,
+        )
+        return {"upload_token": token, "expires_in": ttl}
+
+    def authenticate_cloud_upload_token(self, token: str, *, job_id: str) -> Tuple[Dict[str, Any], str]:
+        """Accepts an upload token only for its own job, while its web session is still
+        valid and its user still active (logout or revocation stops uploads at once)."""
+        claims = self.key_manager.verify_jwt(token, audience=CLOUD_UPLOAD_AUDIENCE, issuer=self.settings.token_issuer)
+        if claims.get("token_use") != CLOUD_UPLOAD_TOKEN_USE or str(claims.get("job") or "") != str(job_id):
+            raise AuthenticationFailedError("Upload token is not valid for this job.")
+        now = self._now()
+        sess = self.repo.get_session_by_id(str(claims["sid"]))
+        if (
+            not sess
+            or sess.get("platform") != "web"
             or sess.get("revoked_at") is not None
             or str(sess.get("user_id")) != str(claims["sub"])
             or sess["idle_expires_at"] <= now

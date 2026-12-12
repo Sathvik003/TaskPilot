@@ -146,6 +146,16 @@ describe('offline grace policy', () => {
     });
   });
 
+  it('checks the configured issuer (production: the API origin), not a fixed name', () => {
+    const prodIssuer = 'https://taskpilot-api.onrender.com';
+    const prodLease = record({ lease: signer.lease({ sub: 'u1', sid: SID_A, iatSeconds: serverNow, iss: prodIssuer }) });
+    const nowMs = localAtRefresh + HOUR * 1000;
+    expect(evaluateOfflineGrace({ record: prodLease, nowMs, issuer: prodIssuer }).allowed).toBe(true);
+    // The same lease is refused where another issuer is expected, and vice versa.
+    expect(evaluateOfflineGrace({ record: prodLease, nowMs }).reason).toBe('lease_invalid');
+    expect(evaluateOfflineGrace({ record: record(), nowMs, issuer: prodIssuer }).reason).toBe('lease_invalid');
+  });
+
   it('stops when the lease itself expires', () => {
     const short = record({ lease: signer.lease({ sub: 'u1', sid: SID_A, iatSeconds: serverNow, ttlSeconds: HOUR }) });
     expect(evaluateOfflineGrace({ record: short, nowMs: localAtRefresh + 2 * HOUR * 1000 }).reason).toBe('lease_expired');

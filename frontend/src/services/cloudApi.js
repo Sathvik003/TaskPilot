@@ -7,11 +7,25 @@
  * - Uploads only files the user explicitly selected in the browser, one streamed request per
  *   file (raw body, no multipart). Limits are checked here for a fast message and enforced
  *   again by the server while the bytes arrive.
+ * - Production web app (free *.vercel.app + *.onrender.com hosts): every request above is
+ *   same-origin and the web host proxies /api/* to the API, so the session cookie stays
+ *   first-party. Uploads are the exception: the web host's proxy limits request size, so
+ *   file bytes go straight to the API host (UPLOAD_ORIGIN), authorized by a short-lived
+ *   token that is valid for one job only. No cookie is sent on that cross-site request.
  */
 
 import { AUTH_API_BASE, csrfHeaders } from './authApi';
 
 const CLOUD_PREFIX = `${AUTH_API_BASE}/api/cloud`;
+
+// Set at build time from frontend/deployment.config.json (vite.config.js); empty in
+// development and tests, where uploads use the normal session request.
+/* global __TASKPILOT_UPLOAD_ORIGIN__ */
+export const UPLOAD_ORIGIN = String(
+  typeof __TASKPILOT_UPLOAD_ORIGIN__ !== 'undefined' ? __TASKPILOT_UPLOAD_ORIGIN__ : '',
+).replace(/\/+$/, '');
+// Refresh the job's upload token when less than this much of its lifetime is left.
+const UPLOAD_TOKEN_MARGIN_MS = 60 * 1000;
 
 export const DEFAULT_CLOUD_LIMITS = Object.freeze({
   max_file_bytes: 100 * 1024 * 1024,
@@ -42,19 +56,22 @@ function errorMessage(payload, status) {
   return 'Something went wrong. Please try again.';
 }
 
-async function request(path, { method = 'GET', body, rawBody, signal } = {}) {
+async function request(path, { method = 'GET', body, rawBody, signal, uploadToken, uploadOrigin = UPLOAD_ORIGIN } = {}) {
   const headers = { Accept: 'application/json' };
   const mutating = method !== 'GET';
-  if (mutating) Object.assign(headers, csrfHeaders());
+  // A direct upload carries its job-scoped token instead of the cookie + CSRF token.
+  if (uploadToken) headers.Authorization = `Bearer ${uploadToken}`;
+  else if (mutating) Object.assign(headers, csrfHeaders());
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (rawBody !== undefined) headers['Content-Type'] = 'application/octet-stream';
+  const base = uploadToken ? `${String(uploadOrigin).replace(/\/+$/, '')}/api/cloud` : CLOUD_PREFIX;
 
   let response;
   try {
-    response = await fetch(`${CLOUD_PREFIX}${path}`, {
+    response = await fetch(`${base}${path}`, {
       method,
       headers,
-      credentials: 'include',
+      credentials: uploadToken ? 'omit' : 'include',
       cache: 'no-store',
       signal,
       body: rawBody !== undefined ? rawBody : body !== undefined ? JSON.stringify(body) : undefined,
@@ -118,8 +135,9 @@ export const cloudApi = {
   createJob: (kind) => request('/jobs', { method: 'POST', body: { kind } }),
   getJob: (jobId) => request(`/jobs/${enc(jobId)}`),
   deleteJob: (jobId) => request(`/jobs/${enc(jobId)}`, { method: 'DELETE' }),
-  uploadFile: (jobId, file, name, { signal } = {}) =>
-    request(`/jobs/${enc(jobId)}/files?name=${enc(name)}`, { method: 'PUT', rawBody: file, signal }),
+  uploadToken: (jobId, { signal } = {}) => request(`/jobs/${enc(jobId)}/upload-token`, { method: 'POST', signal }),
+  uploadFile: (jobId, file, name, { signal, uploadToken, uploadOrigin } = {}) =>
+    request(`/jobs/${enc(jobId)}/files?name=${enc(name)}`, { method: 'PUT', rawBody: file, signal, uploadToken, uploadOrigin }),
   analyze: (jobId) => request(`/jobs/${enc(jobId)}/analyze`, { method: 'POST' }),
   exportZip: (jobId, { approvedMoves = [], approvedDuplicates = [], approvedEmptyFiles = [] } = {}) =>
     request(`/jobs/${enc(jobId)}/export`, {
@@ -147,13 +165,25 @@ export const cloudApi = {
  * Uploads files one at a time into a job. Stops at the first refusal (limits, names, types)
  * and reports it; files uploaded before that stay in the job.
  */
-export async function uploadFiles(jobId, entries, { onProgress, signal } = {}) {
+export async function uploadFiles(jobId, entries, { onProgress, signal, uploadOrigin = UPLOAD_ORIGIN } = {}) {
   const total = entries.reduce((sum, e) => sum + e.file.size, 0);
   let sent = 0;
   const uploaded = [];
+  let token = null;
+  let tokenExpiresAt = 0;
   for (const [index, entry] of entries.entries()) {
     onProgress?.({ index, count: entries.length, sentBytes: sent, totalBytes: total, name: entry.name });
-    uploaded.push(await cloudApi.uploadFile(jobId, entry.file, entry.name, { signal }));
+    let uploadToken;
+    if (uploadOrigin) {
+      if (!token || Date.now() > tokenExpiresAt - UPLOAD_TOKEN_MARGIN_MS) {
+        const issued = await cloudApi.uploadToken(jobId, { signal });
+        token = issued?.upload_token;
+        tokenExpiresAt = Date.now() + Number(issued?.expires_in || 0) * 1000;
+        if (!token) throw new CloudApiError('The upload could not be authorized. Please try again.');
+      }
+      uploadToken = token;
+    }
+    uploaded.push(await cloudApi.uploadFile(jobId, entry.file, entry.name, { signal, uploadToken, uploadOrigin }));
     sent += entry.file.size;
   }
   onProgress?.({ index: entries.length, count: entries.length, sentBytes: sent, totalBytes: total, name: null });

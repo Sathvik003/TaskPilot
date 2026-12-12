@@ -94,7 +94,11 @@ class CloudJobRepository:
             from psycopg_pool import ConnectionPool
             from psycopg.rows import dict_row
 
-            self._pool = ConnectionPool(database_url, min_size=1, max_size=8, kwargs={"row_factory": dict_row}, open=True)
+            from auth.db import pool_sizes
+
+            min_size, max_size = pool_sizes()
+            self._pool = ConnectionPool(database_url, min_size=min_size, max_size=max_size,
+                                        kwargs={"row_factory": dict_row}, open=True)
             self.dialect = "postgres"
         else:
             if sqlite_path != ":memory:":

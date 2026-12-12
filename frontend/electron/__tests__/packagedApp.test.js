@@ -17,7 +17,7 @@ import path from 'node:path';
 const require = createRequire(import.meta.url);
 const { APP_ORIGIN, hasOrigin, urlOrigin } = require('../origins.cjs');
 const { createAppProtocolHandler, resolveAppAsset } = require('../appProtocol.cjs');
-const { PRODUCTION_API_ORIGIN, parseBuildInfo, resolveDesktopConfig } = require('../config.cjs');
+const { TOKEN_ISSUER, parseBuildInfo, parseProductionApiOrigin, resolveDesktopConfig } = require('../config.cjs');
 const { createBackendSpec, packagedBaseEnv } = require('../backendSupervisor.cjs');
 const {
   buildContentSecurityPolicy,
@@ -32,7 +32,10 @@ const installed = {
   electronDir,
   resourcesPath: 'C:\\Program Files\\TaskPilot\\resources',
   localAppData: 'C:\\Users\\u\\AppData\\Local',
+  // Baked in at build time from frontend/deployment.config.json.
+  buildInfo: { profile: 'production', apiOrigin: 'https://taskpilot-api.onrender.com' },
 };
+const PROD_API = 'https://taskpilot-api.onrender.com';
 
 const HOSTILE_ENV = {
   TASKPILOT_RENDERER_URL: 'http://localhost:5173',
@@ -126,8 +129,9 @@ describe('packaged config', () => {
       packaged: true,
       desktopAuthMode: 'verify_only',
       optimizerMode: 'remote',
-      authApiBase: PRODUCTION_API_ORIGIN,
-      jwksUrl: 'https://api.taskpilot.com/api/auth/jwks',
+      authApiBase: PROD_API,
+      tokenIssuer: PROD_API,
+      jwksUrl: `${PROD_API}/api/auth/jwks`,
       port: 8000,
       backendOrigin: 'http://127.0.0.1:8000',
       rendererUrl: 'app://taskpilot/index.html',
@@ -150,10 +154,22 @@ describe('packaged config', () => {
     expect(() => resolveDesktopConfig({}, { ...installed, localAppData: 'relative' })).toThrow();
   });
 
-  it('a production build cannot be pointed at another API', () => {
-    expect(parseBuildInfo(null)).toEqual({ profile: 'production', apiOrigin: PRODUCTION_API_ORIGIN });
-    expect(() => parseBuildInfo({ profile: 'production', apiOrigin: 'https://evil.example.com' })).toThrow();
+  it('a production build uses the public https API origin baked into it, which is also the issuer', () => {
+    expect(parseBuildInfo({ profile: 'production', apiOrigin: PROD_API })).toEqual({
+      profile: 'production', apiOrigin: PROD_API, tokenIssuer: PROD_API,
+    });
+    // No origin, the committed placeholder, or anything not a public https origin: refused.
+    for (const apiOrigin of [
+      undefined, null, '', 'https://render-service.invalid', 'http://taskpilot-api.onrender.com',
+      'https://taskpilot-api.onrender.com/', 'https://taskpilot-api.onrender.com/api', 'https://u:p@taskpilot-api.onrender.com',
+      'https://localhost', 'https://127.0.0.1', 'https://[::1]', 'https://api.example', 'https://intranet',
+    ]) {
+      expect(() => parseBuildInfo({ profile: 'production', apiOrigin }), String(apiOrigin)).toThrow();
+    }
+    expect(() => parseBuildInfo(null)).toThrow();
     expect(() => parseBuildInfo({ profile: 'staging' })).toThrow();
+    expect(parseProductionApiOrigin(PROD_API)).toBe(PROD_API);
+    // An environment variable can never change it (see the hostile-environment test above).
   });
 
   it('a test build talks to a loopback API only and keeps data below its test folder', () => {
@@ -168,7 +184,7 @@ describe('packaged config', () => {
       buildProfile: 'test',
       authApiBase: 'http://127.0.0.1:18443',
       desktopAuthMode: 'verify_only',
-      tokenIssuer: 'https://api.taskpilot.com',
+      tokenIssuer: TOKEN_ISSUER, // the fake test API signs with the development label
       port: 8000,
       rendererOrigin: APP_ORIGIN,
       localAppData: path.join(root, 'LocalAppData'),
@@ -221,8 +237,8 @@ describe('frozen backend launch', () => {
       TASKPILOT_RUNTIME_MODE: 'desktop',
       TASKPILOT_ENV: 'production',
       TASKPILOT_DESKTOP_AUTH_MODE: 'verify_only',
-      TASKPILOT_AUTH_ISSUER: 'https://api.taskpilot.com',
-      TASKPILOT_AUTH_JWKS_URL: 'https://api.taskpilot.com/api/auth/jwks',
+      TASKPILOT_AUTH_ISSUER: PROD_API,
+      TASKPILOT_AUTH_JWKS_URL: `${PROD_API}/api/auth/jwks`,
       TASKPILOT_LOCAL_AUTHZ: 'enforce',
       TASKPILOT_BACKEND_PORT: '8000',
       CORS_ALLOWED_ORIGINS: 'app://taskpilot',

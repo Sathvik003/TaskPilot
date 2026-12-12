@@ -1831,6 +1831,20 @@ def _soffice_command(soffice: str, *args: str) -> List[str]:
     return [soffice, *extra, *args]
 
 
+_SOFFICE_DEFAULT_TIMEOUT = 120
+
+
+def _soffice_timeout() -> int:
+    """Seconds one LibreOffice run may take. Desktop: 120. Inside the cloud sandbox the
+    job already has its own (configurable) time limit, so LibreOffice may use all of it:
+    on a slow shared CPU a large spreadsheet can need more than 120 s."""
+    try:
+        sandbox = int((os.environ.get("TASKPILOT_SANDBOX_CPU_SECONDS") or "0").strip())
+    except ValueError:
+        sandbox = 0
+    return max(_SOFFICE_DEFAULT_TIMEOUT, sandbox)
+
+
 def _convert_libreoffice_to(
     src_path: str,
     target_ext_no_dot: str,
@@ -1850,7 +1864,7 @@ def _convert_libreoffice_to(
             _soffice_command(soffice, "--headless", "--norestore", "--convert-to", fmt_clean, "--outdir", staging_dir, src_path),
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=_soffice_timeout(),
             check=False,
         )
         produced = os.path.join(staging_dir, f"{stem}.{fmt_clean}")
@@ -2073,7 +2087,7 @@ def _convert_single_item(
                             _soffice_command(soffice, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", staging_dir, src_path),
                             capture_output=True,
                             text=True,
-                            timeout=120,
+                            timeout=_soffice_timeout(),
                             check=False,
                         )
                         produced = os.path.join(staging_dir, f"{stem}.pdf")

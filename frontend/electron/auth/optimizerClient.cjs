@@ -13,7 +13,8 @@
  */
 const { CloudHttpError, CloudNetworkError, parseAuthBaseUrl } = require('./cloudClient.cjs');
 
-const DEFAULT_TIMEOUT_MS = 90_000;
+// A sleeping free-tier API wakes in about a minute; the AI answer follows.
+const DEFAULT_TIMEOUT_MS = 110_000;
 const GATEWAY_STATUSES = new Set([502, 504]);
 const LIMITS = Object.freeze({ code: 500_000, language: 64, context: 20_000 });
 const MAX_LIST_ITEMS = 100;

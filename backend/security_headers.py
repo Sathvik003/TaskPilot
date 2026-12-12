@@ -5,6 +5,10 @@ downloads are never buffered).
 Headers a route already set (for example the download routes' `Content-Security-Policy:
 sandbox` and `Cache-Control: no-store`) are kept; these are defaults only. CORS, CSRF and
 cookie behaviour are untouched.
+
+`Cache-Control: no-store` is a default too: API answers are per-user, and the web host's
+same-origin proxy (Vercel rewrite) must never cache one. Routes that may be cached (the
+public JWKS) set their own value.
 """
 
 from __future__ import annotations
@@ -20,8 +24,10 @@ BASE_HEADERS: Tuple[Tuple[str, str], ...] = (
     # The API returns data, never pages: nothing may load from it or frame it.
     ("content-security-policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
     ("cross-origin-opener-policy", "same-origin"),
-    # app.taskpilot.com and api.taskpilot.com are the same site, so previews still load.
+    # Browsers load previews and downloads through the web app's same-origin /api proxy,
+    # so this never blocks TaskPilot itself; other sites cannot embed API responses.
     ("cross-origin-resource-policy", "same-site"),
+    ("cache-control", "no-store"),
     ("permissions-policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
     ("x-permitted-cross-domain-policies", "none"),
 )

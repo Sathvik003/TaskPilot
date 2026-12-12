@@ -112,13 +112,20 @@ class CloudService:
         self._reserved_user: Dict[str, int] = {}   # ... per user (daily quota)
         self._stop = threading.Event()
         self._sweeper: Optional[threading.Thread] = None
+        # Bounds memory: heavy workers (analysis, ZIP export, conversion) queue for a slot.
+        self._work_slots = threading.BoundedSemaphore(max(1, settings.max_concurrent_jobs))
 
     # ── helpers ──
     def _spawn(self, name: str, target: Callable[[], None]) -> None:
         if self._run_inline:
             target()
             return
-        threading.Thread(target=target, name=f"taskpilot-cloud-{name}", daemon=True).start()
+
+        def run() -> None:
+            with self._work_slots:
+                target()
+
+        threading.Thread(target=run, name=f"taskpilot-cloud-{name}", daemon=True).start()
 
     def _owned(self, user_id: str, job_id: str) -> Dict[str, Any]:
         try:
@@ -206,7 +213,7 @@ class CloudService:
             self._purge(job["job_id"], user_id, status="DELETED")
         return self.repo.get_job(job_id=job["job_id"], user_id=user_id)
 
-    def _purge(self, job_id: str, user_id: str, *, status: str) -> None:
+    def _purge(self, job_id: str, user_id: str, *, status: str, label: Optional[str] = None) -> None:
         try:
             self.storage.purge_job(user_id, job_id)
         except OSError as exc:  # retried by the next sweep
@@ -214,7 +221,8 @@ class CloudService:
             return
         self.repo.delete_files(job_id=job_id, user_id=user_id)
         self.repo.update_job(job_id=job_id, user_id=user_id, now=self.now(), status=status,
-                             purged_at=self.now(), phase_label="Files deleted." if status == "DELETED" else "Expired; files deleted.")
+                             purged_at=self.now(),
+                             phase_label=label or ("Files deleted." if status == "DELETED" else "Expired; files deleted."))
 
     # ── uploads ──
     async def upload(self, *, user_id: str, job_id: str, raw_name: str, content_length: Optional[int],
@@ -550,6 +558,43 @@ class CloudService:
         data["filename"] = rec["display_name"]
         return relativize(data, str(self.storage.job_dir(user_id, rec["job_id"]).resolve()))
 
+    # ── restart recovery ──
+    def recover_after_restart(self) -> int:
+        """Run once when the service starts, before it accepts traffic.
+
+        Job files live on this instance's local disk. On a host with an ephemeral filesystem
+        (Render: every restart, spin-down and deploy) they are gone after a restart, so a job
+        whose folder is missing is closed as expired instead of pointing at files that no
+        longer exist (and holding storage quota). A job that was being processed when the
+        previous process stopped can never finish: it is marked failed (an export returns to
+        READY, its analysis is still valid). Returns the number of jobs changed.
+        """
+        changed = 0
+        for job_id, user_id in self.repo.live_job_keys():
+            try:
+                folder_exists = self.storage.job_dir(user_id, job_id).is_dir()
+            except ValueError:
+                continue
+            if not folder_exists:
+                self._purge(job_id, user_id, status="EXPIRED",
+                            label="The server restarted and this job's files were deleted. Please upload them again.")
+                changed += 1
+                continue
+            job = self.repo.get_job(job_id=job_id, user_id=user_id)
+            status = (job or {}).get("status")
+            if status == "EXPORTING":
+                ok = self.repo.update_job(job_id=job_id, user_id=user_id, now=self.now(), expect_status=("EXPORTING",),
+                                          status="READY", phase_label="Export interrupted.",
+                                          error_message="The server restarted while building the ZIP. Please try again.")
+            elif status in ("ANALYZING", "PROCESSING"):
+                ok = self.repo.update_job(job_id=job_id, user_id=user_id, now=self.now(), expect_status=(status,),
+                                          status="FAILED", phase_label="Interrupted.",
+                                          error_message="The server restarted while this job was running. Please start it again.")
+            else:
+                ok = False
+            changed += 1 if ok else 0
+        return changed
+
     # ── expiry ──
     def sweep(self) -> int:
         """Deletes files of expired jobs and any job folder without a live record."""
@@ -603,13 +648,12 @@ def get_cloud_service() -> CloudService:
                                       auth_sqlite_path=None if auth.database_url else auth.resolve_sqlite_auth_path())
             import db_migrations  # Phase 4: external mode checks the schema, never changes it
 
-            external = db_migrations.migrations_mode() == "external"
-            if external:
-                db_migrations.require_applied(cfg.database_url, db_migrations.REQUIRED_VERSIONS)
+            external = db_migrations.prepare_schema(cfg.database_url, db_migrations.REQUIRED_VERSIONS)
             repo = CloudJobRepository(sqlite_path=cfg.sqlite_path, database_url=cfg.database_url)
             if not external:
                 repo.apply_migrations()
             svc = CloudService(settings=cfg, repo=repo)
+            svc.recover_after_restart()
             svc.sweep()
             svc.start_sweeper()
             _SERVICE = svc

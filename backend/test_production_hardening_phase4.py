@@ -65,6 +65,12 @@ def _base() -> Dict[str, Any]:
     return {f.name: getattr(base, f.name) for f in dataclasses.fields(base)}
 
 
+# Free service domains (no custom domain): the web app proxies /api/* to the API.
+WEB = "https://taskpilot-web.vercel.app"
+API_HOST = "taskpilot-api.onrender.com"
+API = f"https://{API_HOST}"
+
+
 def production_settings(**overrides: Any) -> AuthSettings:
     """A configuration that satisfies every production rule (all values synthetic)."""
     data = _base()
@@ -79,7 +85,7 @@ def production_settings(**overrides: Any) -> AuthSettings:
         gmail_app_password=None,
         google_client_id="1234567890-synthetic.apps.googleusercontent.com",
         google_client_secret="synthetic-google-client-secret",
-        google_redirect_uri="https://api.taskpilot.com/api/auth/google/callback",
+        google_redirect_uri=f"{WEB}/api/auth/google/callback",
         jwt_private_key_pem=_pem(),
         jwt_key_id="tp-ed25519-2027-01",
         jwt_dev_key_path=None,
@@ -91,10 +97,13 @@ def production_settings(**overrides: Any) -> AuthSettings:
         test_ephemeral_secrets=False,
         cookie_secure=True,
         cookie_domain=None,
-        cors_allowed_origins=("https://app.taskpilot.com",),
-        trusted_hosts=("api.taskpilot.com",),
-        web_app_base_url="https://app.taskpilot.com",
+        cookie_name="__Host-tp_web_session",
+        cors_allowed_origins=(WEB,),
+        trusted_hosts=(API_HOST,),
+        web_app_base_url=WEB,
         trusted_proxy_hops=1,
+        token_issuer=API,
+        token_issuer_configured=True,
     )
     data.update(overrides)
     return AuthSettings(**data)
@@ -106,7 +115,15 @@ class ProductionValidationTests(unittest.TestCase):
         self.assertEqual(cfg.production_problems(), [])
         cfg.validate_for_startup()
         production_settings(env="staging").validate_for_startup()
-        production_settings(cookie_domain=".taskpilot.com").validate_for_startup()
+        # A callback served directly by the API host is still allowed.
+        production_settings(google_redirect_uri=f"{API}/api/auth/google/callback").validate_for_startup()
+        # A later custom domain (both hosts on one registrable domain) may share a cookie.
+        production_settings(
+            cookie_name="tp_web_session", cookie_domain=".taskpilot.com",
+            cors_allowed_origins=("https://app.taskpilot.com",), web_app_base_url="https://app.taskpilot.com",
+            trusted_hosts=("api.taskpilot.com",), token_issuer="https://api.taskpilot.com",
+            google_redirect_uri="https://api.taskpilot.com/api/auth/google/callback",
+        ).validate_for_startup()
 
     def assertRejected(self, needle: str, **overrides: Any) -> None:
         cfg = production_settings(**overrides)
@@ -129,20 +146,34 @@ class ProductionValidationTests(unittest.TestCase):
             ("TASKPILOT_EMAIL_MODE", {"resend_api_key": "CHANGE_ME"}),
             ("GOOGLE_OAUTH_CLIENT_ID", {"google_client_id": "CHANGE_ME"}),
             ("GOOGLE_OAUTH_CLIENT_SECRET", {"google_client_secret": ""}),
-            ("GOOGLE_OAUTH_REDIRECT_URI", {"google_redirect_uri": "http://api.taskpilot.com/api/auth/google/callback"}),
+            ("GOOGLE_OAUTH_REDIRECT_URI", {"google_redirect_uri": f"http://{API_HOST}/api/auth/google/callback"}),
+            ("GOOGLE_OAUTH_REDIRECT_URI", {"google_redirect_uri": "http://taskpilot-web.vercel.app/api/auth/google/callback"}),
             ("GOOGLE_OAUTH_REDIRECT_URI", {"google_redirect_uri": "https://evil.example.com/api/auth/google/callback"}),
-            ("GOOGLE_OAUTH_REDIRECT_URI", {"google_redirect_uri": "https://api.taskpilot.com/callback"}),
+            ("GOOGLE_OAUTH_REDIRECT_URI", {"google_redirect_uri": "https://other-project.vercel.app/api/auth/google/callback"}),
+            ("GOOGLE_OAUTH_REDIRECT_URI", {"google_redirect_uri": f"{WEB}/callback"}),
+            ("GOOGLE_OAUTH_REDIRECT_URI", {"google_redirect_uri": f"{WEB}/api/auth/google/callback?x=1"}),
             ("CORS_ALLOWED_ORIGINS", {"cors_allowed_origins": ()}),
-            ("https origins", {"cors_allowed_origins": ("https://app.taskpilot.com", "http://localhost:5173")}),
-            ("https origins", {"cors_allowed_origins": ("http://app.taskpilot.com",)}),
-            ("https origins", {"cors_allowed_origins": ("https://*.taskpilot.com",)}),
-            ("WEB_APP_BASE_URL must be an https", {"web_app_base_url": "http://app.taskpilot.com"}),
-            ("listed in CORS_ALLOWED_ORIGINS", {"web_app_base_url": "https://www.taskpilot.com"}),
+            ("https origins", {"cors_allowed_origins": (WEB, "http://localhost:5173")}),
+            ("https origins", {"cors_allowed_origins": ("http://taskpilot-web.vercel.app",)}),
+            ("https origins", {"cors_allowed_origins": ("https://*.vercel.app",)}),
+            ("WEB_APP_BASE_URL must be an https", {"web_app_base_url": "http://taskpilot-web.vercel.app"}),
+            ("listed in CORS_ALLOWED_ORIGINS", {"web_app_base_url": "https://other-project.vercel.app",
+                                                "google_redirect_uri": f"{API}/api/auth/google/callback"}),
             ("TRUSTED_HOSTS", {"trusted_hosts": ()}),
-            ("TRUSTED_HOSTS must list", {"trusted_hosts": ("api.taskpilot.com", "localhost")}),
-            ("TRUSTED_HOSTS must list", {"trusted_hosts": ("*",), "google_redirect_uri": "https://api.taskpilot.com/api/auth/google/callback"}),
+            ("TRUSTED_HOSTS must list", {"trusted_hosts": (API_HOST, "localhost")}),
+            ("TRUSTED_HOSTS must list", {"trusted_hosts": ("*",)}),
+            ("TASKPILOT_TOKEN_ISSUER", {"token_issuer_configured": False}),
+            ("TASKPILOT_TOKEN_ISSUER must be", {"token_issuer": "https://api.taskpilot.com"}),
+            ("TASKPILOT_TOKEN_ISSUER must be", {"token_issuer": f"http://{API_HOST}"}),
+            ("TASKPILOT_TOKEN_ISSUER must be", {"token_issuer": f"{API}/api"}),
+            ("TASKPILOT_TOKEN_ISSUER must be", {"token_issuer": WEB}),
             ("TASKPILOT_COOKIE_SECURE", {"cookie_secure": False}),
             ("TASKPILOT_COOKIE_DOMAIN", {"cookie_domain": ".example.com"}),
+            # vercel.app / onrender.com are public suffixes: a cookie can never span them.
+            ("TASKPILOT_COOKIE_DOMAIN", {"cookie_domain": ".onrender.com"}),
+            ("TASKPILOT_COOKIE_DOMAIN", {"cookie_domain": ".vercel.app"}),
+            ("TASKPILOT_COOKIE_DOMAIN", {"cookie_domain": API_HOST}),
+            ("__Host-", {"cookie_domain": API_HOST, "cookie_name": "__Host-x"}),
         ]
         for needle, overrides in cases:
             with self.subTest(needle=needle, overrides=overrides):
@@ -190,7 +221,7 @@ class ProductionValidationTests(unittest.TestCase):
 
 class SecurityHeaderTests(unittest.TestCase):
     def _cloud_client(self, settings: AuthSettings) -> TestClient:
-        return TestClient(main.build_app(settings), base_url="https://api.taskpilot.com")
+        return TestClient(main.build_app(settings), base_url=API)
 
     def test_cloud_api_headers_and_hsts_in_production(self) -> None:
         client = self._cloud_client(production_settings())
@@ -203,6 +234,10 @@ class SecurityHeaderTests(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", h["content-security-policy"])
         self.assertEqual(h["strict-transport-security"], HSTS_VALUE)
         self.assertEqual(h["cross-origin-resource-policy"], "same-site")
+        # Per-user answers are never cached, also not by the web host's proxy.
+        self.assertEqual(h["cache-control"], "no-store")
+        # The public JWKS keeps its own caching.
+        self.assertEqual(client.get("/api/auth/jwks").headers["cache-control"], "public, max-age=300")
         # rejected hosts get the headers too (middleware is outermost)
         bad = TestClient(main.build_app(production_settings()), base_url="https://evil.example.com").get("/health")
         self.assertEqual(bad.status_code, 400)
@@ -215,10 +250,10 @@ class SecurityHeaderTests(unittest.TestCase):
 
     def test_cors_preflight_unchanged(self) -> None:
         client = self._cloud_client(production_settings())
-        ok = client.options("/api/cloud/jobs", headers={"Origin": "https://app.taskpilot.com", "Access-Control-Request-Method": "POST",
+        ok = client.options("/api/cloud/jobs", headers={"Origin": WEB, "Access-Control-Request-Method": "POST",
                                                         "Access-Control-Request-Headers": "x-csrf-token,content-type"})
         self.assertEqual(ok.status_code, 200)
-        self.assertEqual(ok.headers["access-control-allow-origin"], "https://app.taskpilot.com")
+        self.assertEqual(ok.headers["access-control-allow-origin"], WEB)
         self.assertEqual(ok.headers["access-control-allow-credentials"], "true")
         bad = client.options("/api/cloud/jobs", headers={"Origin": "https://evil.example.com", "Access-Control-Request-Method": "POST"})
         self.assertNotIn("access-control-allow-origin", bad.headers)

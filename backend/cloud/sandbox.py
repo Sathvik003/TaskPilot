@@ -45,6 +45,12 @@ _LO_PROFILE_XCU = """<?xml version="1.0" encoding="UTF-8"?>
 # Environment variables passed through to the child (everything else is dropped).
 _PASS_ENV = ("PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC", "FONTCONFIG_PATH", "FONTCONFIG_FILE")
 
+# Thread-count settings forced to 1 in the child (see child_environment).
+_SINGLE_THREAD_ENV = (
+    "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS", "OPENCV_FOR_THREADS_NUM",
+)
+
 
 class SandboxError(Exception):
     """The conversion did not produce a usable output (message is safe to log)."""
@@ -104,6 +110,12 @@ def child_environment(dirs: Dict[str, Path], limits: SandboxLimits) -> Dict[str,
         "TASKPILOT_SANDBOX_MAX_OPEN_FILES": str(limits.max_open_files),
         "TASKPILOT_SANDBOX_CPU_SECONDS": str(limits.timeout_seconds + 5),
     })
+    # Native libraries (OpenBLAS/OpenMP, OpenCV, numexpr) size their thread
+    # pools from the host CPU count and reserve address space per thread. On a
+    # small container that still reports many CPUs this exhausts the RLIMIT_AS
+    # cap before any real work is done (measured: PDF->DOCX failed at 3 GB but
+    # needs ~210 MB with one thread). One conversion runs one thread.
+    env.update({name: "1" for name in _SINGLE_THREAD_ENV})
     env.setdefault("LANG", "C.UTF-8")
     return env
 

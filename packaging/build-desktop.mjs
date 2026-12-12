@@ -18,7 +18,9 @@
  *   4. electron-builder (packaging/electron-builder.config.cjs) -> <out>\release-<profile>
  *
  * Nothing secret is read or written: no .env, no keys, no databases. The production
- * profile always targets https://api.taskpilot.com (fixed in electron/config.cjs).
+ * profile targets the API origin in frontend/deployment.config.json (baked into the app
+ * package; also the token issuer). A production build refuses the committed *.invalid
+ * placeholders, so run frontend/scripts/configure-deployment.mjs first.
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -105,6 +107,14 @@ function copyElectronSources(src, dest) {
   }
 }
 
+/** The production API origin from frontend/deployment.config.json, checked exactly as the
+ *  installed app will check it (placeholders and non-public origins are refused). */
+function productionApiOrigin() {
+  const { parseProductionApiOrigin } = requireFromFrontend('./electron/config.cjs');
+  const cfg = JSON.parse(fs.readFileSync(path.join(FRONTEND, 'deployment.config.json'), 'utf8'));
+  return parseProductionApiOrigin(cfg.apiOrigin);
+}
+
 function stageApp(opts, version) {
   const stage = path.join(opts.out, `app-${opts.profile}`);
   fs.rmSync(stage, { recursive: true, force: true });
@@ -113,7 +123,9 @@ function stageApp(opts, version) {
   if (!fs.existsSync(path.join(dist, 'index.html'))) throw new Error('frontend/dist is missing: build the frontend first.');
   fs.cpSync(dist, path.join(stage, 'dist'), { recursive: true, filter: (p) => !p.endsWith('.map') });
   copyElectronSources(ELECTRON_SRC, path.join(stage, 'electron'));
-  const taskpilotBuild = opts.profile === 'test' ? { profile: 'test', apiOrigin: opts.testApiOrigin } : { profile: 'production' };
+  const taskpilotBuild = opts.profile === 'test'
+    ? { profile: 'test', apiOrigin: opts.testApiOrigin }
+    : { profile: 'production', apiOrigin: productionApiOrigin() };
   const pkg = {
     name: opts.profile === 'test' ? 'taskpilot-test' : 'taskpilot',
     productName: opts.profile === 'test' ? 'TaskPilot Test' : 'TaskPilot',
@@ -130,6 +142,8 @@ function stageApp(opts, version) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  // Refuse a production build with placeholder addresses before spending time building.
+  if (opts.profile === 'production') productionApiOrigin();
   fs.mkdirSync(opts.out, { recursive: true });
   const frontendPkg = JSON.parse(fs.readFileSync(path.join(FRONTEND, 'package.json'), 'utf8'));
   const version = frontendPkg.version;

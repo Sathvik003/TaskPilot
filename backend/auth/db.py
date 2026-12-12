@@ -11,6 +11,7 @@ Provides:
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import uuid
@@ -190,10 +191,30 @@ class AuthRepository(Protocol):
     def close(self) -> None: ...
 
 
+def pool_sizes() -> tuple:
+    """(min, max) connections per PostgreSQL pool. The service holds two pools (auth and
+    cloud jobs). TASKPILOT_DB_POOL_MIN_SIZE=0 lets idle connections close (after psycopg's
+    10-minute max_idle), so a scale-to-zero database such as Neon Free can suspend."""
+    def read(name: str, default: int, minimum: int) -> int:
+        raw = (os.getenv(name) or "").strip()
+        try:
+            return max(minimum, int(raw)) if raw else default
+        except ValueError:
+            return default
+
+    min_size = read("TASKPILOT_DB_POOL_MIN_SIZE", 1, 0)
+    max_size = max(1, min_size, read("TASKPILOT_DB_POOL_MAX_SIZE", 8, 1))
+    return min_size, max_size
+
+
 class PostgresAuthRepository:
     """PostgreSQL implementation backed by psycopg ConnectionPool."""
 
-    def __init__(self, database_url: str, min_size: int = 1, max_size: int = 8) -> None:
+    def __init__(self, database_url: str, min_size: Optional[int] = None, max_size: Optional[int] = None) -> None:
+        if min_size is None or max_size is None:
+            env_min, env_max = pool_sizes()
+            min_size = env_min if min_size is None else min_size
+            max_size = env_max if max_size is None else max_size
         self._database_url = database_url
         self._pool = ConnectionPool(
             conninfo=database_url,

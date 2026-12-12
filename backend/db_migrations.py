@@ -1,25 +1,34 @@
 """Controlled PostgreSQL schema migrations for the cloud deployment (Phase 4).
 
-Two modes, chosen by TASKPILOT_DB_MIGRATIONS:
+Three modes, chosen by TASKPILOT_DB_MIGRATIONS:
 
   auto      (default) the application applies its idempotent migrations when it starts,
             exactly as before. Desktop, local development and tests use this.
   external  the application never changes the schema. It checks that the required versions
             are recorded in schema_migrations and refuses to start otherwise. Migrations run
-            once per deploy from this script, Render's preDeployCommand:
+            once per deploy from this script (a paid Render preDeployCommand, or an operator):
 
-                python /app/db_migrations.py            apply pending migrations
-                python /app/db_migrations.py --check    list pending versions, change nothing
+                python db_migrations.py            apply pending migrations
+                python db_migrations.py --check    list pending versions, change nothing
+  startup   for a single free instance with no pre-deploy step (Render Free): the service
+            applies pending migrations once while it starts, under the same advisory lock as
+            this script and before it accepts traffic, then checks the schema like
+            "external". If that fails the new version never becomes healthy and the previous
+            one keeps serving. Migrations must stay additive (old code must keep working on
+            the new schema), because the previous instance runs until the new one is live.
 
-The script takes a PostgreSQL advisory lock, so two overlapping runs apply each migration
-once. Output names migration versions only: never the database URL or an error message that
-could contain connection details.
+The advisory lock means overlapping runs (an old and a new instance, or the script and an
+instance) apply each migration once. Session-level advisory locks need a direct connection:
+a transaction-pooling endpoint (Neon "-pooler" host names) is refused. Output names migration
+versions only: never the database URL or an error message that could contain connection
+details.
 """
 from __future__ import annotations
 
 import argparse
 import os
 import sys
+import threading
 import time
 from typing import List, Optional, Sequence
 
@@ -28,7 +37,7 @@ CLOUD_VERSION = "002_cloud_jobs"
 REQUIRED_VERSIONS = (AUTH_VERSION, CLOUD_VERSION)  # in the order they must be applied
 
 MODE_ENV = "TASKPILOT_DB_MIGRATIONS"
-_MODES = ("auto", "external")
+_MODES = ("auto", "external", "startup")
 # Arbitrary fixed 64-bit key shared by every run of this script.
 ADVISORY_LOCK_KEY = 0x7A5C_7061_6C6F_7401 & 0x7FFF_FFFF_FFFF_FFFF
 
@@ -42,6 +51,17 @@ def migrations_mode() -> str:
 
 def _is_postgres(database_url: Optional[str]) -> bool:
     return bool(database_url) and str(database_url).startswith(("postgresql://", "postgres://"))
+
+
+def is_pooled_endpoint(database_url: Optional[str]) -> bool:
+    """Neon's transaction-pooling (PgBouncer) host names contain "-pooler."."""
+    from urllib.parse import urlsplit
+
+    try:
+        host = (urlsplit(str(database_url or "")).hostname or "").lower()
+    except ValueError:
+        return False
+    return "-pooler." in host
 
 
 def applied_versions(database_url: str) -> List[str]:
@@ -70,8 +90,32 @@ def require_applied(database_url: Optional[str], versions: Sequence[str]) -> Non
     if missing:
         raise RuntimeError(
             "Database schema is not up to date (pending: " + ", ".join(missing)
-            + "). Run `python db_migrations.py` (the pre-deploy step) before starting the service."
+            + "). Run `python db_migrations.py` before starting the service, or use TASKPILOT_DB_MIGRATIONS=startup."
         )
+
+
+_STARTUP_LOCK = threading.Lock()
+_startup_done: set = set()
+
+
+def prepare_schema(database_url: Optional[str], versions: Sequence[str]) -> bool:
+    """Called by the application while it builds its repositories.
+
+    Returns True when the schema is managed here (external / startup modes), so the caller
+    must not run its own unlocked migrations; False in "auto" mode.
+    """
+    mode = migrations_mode()
+    if mode == "auto":
+        return False
+    if mode == "startup":
+        if not _is_postgres(database_url):
+            raise RuntimeError(f"{MODE_ENV}=startup requires a PostgreSQL DATABASE_URL.")
+        with _STARTUP_LOCK:
+            if database_url not in _startup_done:
+                apply_all(str(database_url))  # every pending migration, once per process
+                _startup_done.add(str(database_url))
+    require_applied(database_url, versions)
+    return True
 
 
 def apply_all(database_url: str, *, lock_timeout_seconds: float = 120.0) -> List[str]:
@@ -83,6 +127,8 @@ def apply_all(database_url: str, *, lock_timeout_seconds: float = 120.0) -> List
 
     if not _is_postgres(database_url):
         raise RuntimeError("DATABASE_URL must be a PostgreSQL URL.")
+    if is_pooled_endpoint(database_url):
+        raise RuntimeError("Migrations need a direct database connection, not a pooled (-pooler) endpoint.")
     applied: List[str] = []
     with psycopg.connect(database_url, autocommit=True, connect_timeout=15) as lock_conn:
         deadline = time.monotonic() + lock_timeout_seconds

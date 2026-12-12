@@ -17,7 +17,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const { PRODUCTION_API_ORIGIN, TOKEN_ISSUER, resolveDesktopConfig } = require('../config.cjs');
+const { TOKEN_ISSUER, resolveDesktopConfig } = require('../config.cjs');
 const { createBackendSpec, createPythonBackendSpec } = require('../backendSupervisor.cjs');
 const { AuthManager } = require('../auth/authManager.cjs');
 const { CloudHttpError, CloudNetworkError } = require('../auth/cloudClient.cjs');
@@ -38,7 +38,13 @@ const {
 const here = path.dirname(fileURLToPath(import.meta.url));
 const electronDir = path.resolve('C:\\repo\\frontend\\electron');
 // Phase 4 Step 6: a packaged config also needs the install's resources folder.
-const installed = { resourcesPath: 'C:\\Program Files\\TaskPilot\\resources', localAppData: 'C:\\Users\\u\\AppData\\Local' };
+// The production API origin is baked into the build (frontend/deployment.config.json).
+const PROD_API = 'https://taskpilot-api.onrender.com';
+const installed = {
+  resourcesPath: 'C:\\Program Files\\TaskPilot\\resources',
+  localAppData: 'C:\\Users\\u\\AppData\\Local',
+  buildInfo: { profile: 'production', apiOrigin: PROD_API },
+};
 const T0 = Date.UTC(2026, 11, 12, 10, 0, 0);
 
 // ── config ────────────────────────────────────────────────────────────────
@@ -51,12 +57,13 @@ describe('desktop profile', () => {
     };
     const cfg = resolveDesktopConfig(hostile, { electronDir, packaged: true, ...installed });
     expect(cfg.profile).toBe('production');
-    expect(cfg.authApiBase).toBe(PRODUCTION_API_ORIGIN);
-    expect(cfg.authApiBase).toBe('https://api.taskpilot.com');
+    expect(cfg.authApiBase).toBe(PROD_API);
     expect(cfg.desktopAuthMode).toBe('verify_only');
     expect(cfg.optimizerMode).toBe('remote');
-    expect(cfg.tokenIssuer).toBe(TOKEN_ISSUER);
-    expect(cfg.jwksUrl).toBe('https://api.taskpilot.com/api/auth/jwks');
+    // Production tokens are issued by (and their keys published at) the API origin itself.
+    expect(cfg.tokenIssuer).toBe(PROD_API);
+    expect(cfg.tokenIssuer).not.toBe(TOKEN_ISSUER);
+    expect(cfg.jwksUrl).toBe(`${PROD_API}/api/auth/jwks`);
     expect(Object.isFrozen(cfg)).toBe(true);
   });
 
@@ -99,8 +106,8 @@ describe('backend launch environment', () => {
     const env = createBackendSpec(cfg, inherited).env;
     expect(env).toMatchObject({
       TASKPILOT_DESKTOP_AUTH_MODE: 'verify_only',
-      TASKPILOT_AUTH_ISSUER: 'https://api.taskpilot.com',
-      TASKPILOT_AUTH_JWKS_URL: 'https://api.taskpilot.com/api/auth/jwks',
+      TASKPILOT_AUTH_ISSUER: PROD_API,
+      TASKPILOT_AUTH_JWKS_URL: `${PROD_API}/api/auth/jwks`,
       TASKPILOT_LOCAL_AUTHZ: 'enforce',
       GEMINI_API_KEY: '',
     });

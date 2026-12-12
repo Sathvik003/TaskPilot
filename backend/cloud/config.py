@@ -31,6 +31,9 @@ class CloudSettings:
     # Phase 4 bounds: all users' stored uploads + outputs, and one user's uploads per 24 h
     max_storage_bytes: int = 8 * 1024 ** 3
     daily_upload_bytes_per_user: int = 2 * 1024 ** 3
+    # Analyses, ZIP exports and conversions running at the same time across all users;
+    # later jobs wait their turn. 1 on a 512 MB instance (one LibreOffice at a time).
+    max_concurrent_jobs: int = 2
 
 
 def load_cloud_settings(*, max_file_bytes: int, max_batch_bytes: int, database_url: Optional[str],
@@ -55,4 +58,5 @@ def load_cloud_settings(*, max_file_bytes: int, max_batch_bytes: int, database_u
         database_url=database_url,
         max_storage_bytes=_int_env("TASKPILOT_CLOUD_MAX_STORAGE_BYTES", 8 * 1024 ** 3),
         daily_upload_bytes_per_user=_int_env("TASKPILOT_CLOUD_DAILY_UPLOAD_BYTES", 2 * 1024 ** 3),
+        max_concurrent_jobs=_int_env("TASKPILOT_CLOUD_MAX_CONCURRENT_JOBS", 2),
     )

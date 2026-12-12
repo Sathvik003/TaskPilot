@@ -56,8 +56,37 @@ function parseRendererUrl(raw) {
  *   at a separate TaskPilot API) exercises the production path locally; the optimizer then
  *   uses that API too.
  */
-const PRODUCTION_API_ORIGIN = 'https://api.taskpilot.com';
-const TOKEN_ISSUER = 'https://api.taskpilot.com'; // the `iss` of every TaskPilot desktop token
+// The `iss` of tokens issued by a development backend (and by the packaging test API). A
+// production build uses its API origin instead: the cloud API's TASKPILOT_TOKEN_ISSUER is
+// that same origin (see frontend/deployment.config.json).
+const TOKEN_ISSUER = 'https://api.taskpilot.com';
+// Reserved names that can never be a real deployment (the committed placeholders use .invalid).
+const NON_PUBLIC_SUFFIXES = ['.invalid', '.test', '.example', '.localhost', '.local', '.internal'];
+
+/** The production TaskPilot API origin baked into a production build: public https only. */
+function parseProductionApiOrigin(raw) {
+  let url;
+  try {
+    url = new URL(String(raw));
+  } catch {
+    throw new Error('A production build needs the TaskPilot API origin (see frontend/deployment.config.json).');
+  }
+  const host = url.hostname.toLowerCase();
+  if (
+    url.protocol !== 'https:'
+    || url.origin !== String(raw)
+    || url.username
+    || url.password
+    || !host.includes('.')
+    || host === 'localhost'
+    || /^[\d.]+$/.test(host)
+    || host.startsWith('[')
+    || NON_PUBLIC_SUFFIXES.some((suffix) => host.endsWith(suffix))
+  ) {
+    throw new Error('A production build needs a public https TaskPilot API origin (see frontend/deployment.config.json).');
+  }
+  return url.origin;
+}
 const DESKTOP_AUTH_MODES = new Set(['local', 'verify_only']);
 
 function parseDesktopAuthMode(raw) {
@@ -75,7 +104,8 @@ function parseDesktopAuthMode(raw) {
  *   renderer  app://taskpilot (built files from the app package, see appProtocol.cjs)
  *   backend   <resources>\backend\taskpilot-backend\taskpilot-backend.exe (PyInstaller)
  *   port      8000 on 127.0.0.1
- *   API       https://api.taskpilot.com, verify-only
+ *   API       the production API origin baked in at build time (from
+ *             frontend/deployment.config.json), verify-only; it is also the token issuer
  *   data      %LOCALAPPDATA%\TaskPilot\data (history, conversions, backups), outside the
  *             install folder, so updates and uninstall never touch it.
  *
@@ -94,10 +124,8 @@ function parseBuildInfo(raw) {
   const profile = info.profile === undefined ? 'production' : info.profile;
   if (!BUILD_PROFILES.has(profile)) throw new Error('Invalid TaskPilot build profile.');
   if (profile === 'production') {
-    if (info.apiOrigin !== undefined && info.apiOrigin !== PRODUCTION_API_ORIGIN) {
-      throw new Error('A production build always uses the production TaskPilot API.');
-    }
-    return Object.freeze({ profile, apiOrigin: PRODUCTION_API_ORIGIN });
+    const apiOrigin = parseProductionApiOrigin(info.apiOrigin);
+    return Object.freeze({ profile, apiOrigin, tokenIssuer: apiOrigin });
   }
   // Test builds: loopback http only, so a test installer can never point at a real server.
   let url;
@@ -109,7 +137,7 @@ function parseBuildInfo(raw) {
   if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.pathname !== '/' || url.search || url.username) {
     throw new Error('A test build needs an apiOrigin of the form http://127.0.0.1:<port>.');
   }
-  return Object.freeze({ profile, apiOrigin: url.origin });
+  return Object.freeze({ profile, apiOrigin: url.origin, tokenIssuer: TOKEN_ISSUER });
 }
 
 function resolvePackagedConfig(env, { electronDir, resourcesPath, localAppData, buildInfo }) {
@@ -134,7 +162,7 @@ function resolvePackagedConfig(env, { electronDir, resourcesPath, localAppData, 
     buildProfile: build.profile,
     packaged: true,
     desktopAuthMode: 'verify_only',
-    tokenIssuer: TOKEN_ISSUER,
+    tokenIssuer: build.tokenIssuer,
     jwksUrl: `${authApiBase}/api/auth/jwks`,
     optimizerMode: 'remote',
     frontendDir,
@@ -213,7 +241,7 @@ module.exports = {
   DEFAULT_RENDERER_URL,
   PACKAGED_BACKEND_EXE,
   parseBuildInfo,
-  PRODUCTION_API_ORIGIN,
+  parseProductionApiOrigin,
   TOKEN_ISSUER,
   parseDesktopAuthMode,
   parsePort,

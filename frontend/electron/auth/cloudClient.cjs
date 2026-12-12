@@ -11,7 +11,9 @@
  * Redirects are never followed. Nothing is logged; error messages never contain tokens.
  */
 const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
-const DEFAULT_TIMEOUT_MS = 15_000;
+// Long enough for a sleeping free-tier API to wake (Render Free: about one minute). A
+// computer that is really offline fails at once (no connection), not after this wait.
+const DEFAULT_TIMEOUT_MS = 75_000;
 const UNREACHABLE_STATUSES = new Set([502, 503, 504]);
 
 class CloudNetworkError extends Error {

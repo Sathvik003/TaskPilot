@@ -1,9 +1,10 @@
 """
 Phase 4 (step 4) — deployment configuration.
 
-  * render.yaml: every secret comes from Render (generateValue / sync: false), the fixed values
-    plus synthetic secrets pass the production startup checks, and the service migrates
-    through the pre-deploy step only.
+  * render.yaml: a zero-cost Blueprint (Render Free web service only: no Render database, disk,
+    pre-deploy command or paid plan); every secret comes from Render (generateValue / sync:
+    false), the fixed values plus synthetic secrets pass the production startup checks, and the
+    service migrates itself at start-up under the migration lock (TASKPILOT_DB_MIGRATIONS=startup).
   * frontend/vercel.json: build output, SPA fallback, security headers and a CSP that allows
     the API origin without wildcards or unsafe sources.
   * Dockerfile: the production stage is the default (last) build stage.
@@ -74,11 +75,28 @@ class RenderBlueprintTests(unittest.TestCase):
 
     def test_service_shape(self) -> None:
         for needle in ("runtime: docker", "rootDir: backend", "dockerfilePath: ./Dockerfile",
-                       "healthCheckPath: /health", "preDeployCommand: python /app/db_migrations.py",
-                       "numInstances: 1", "ipAllowList: []"):
+                       "healthCheckPath: /health", "numInstances: 1", 'autoDeployTrigger: "off"'):
             self.assertIn(needle, self.text)
-        code = "\n".join(l for l in self.text.splitlines() if not l.lstrip().startswith("#"))
+        code = "\n".join(l.split("#")[0] for l in self.text.splitlines() if not l.lstrip().startswith("#"))
         self.assertNotIn("dockerCommand", code)  # the image's single-worker CMD is used
+
+    def test_zero_cost_blueprint(self) -> None:
+        code = "\n".join(l.split("#")[0].rstrip() for l in self.text.splitlines() if not l.lstrip().startswith("#"))
+        # Exactly one service, explicitly on the Free plan (omitting plan means a paid size).
+        self.assertEqual(re.findall(r"^\s+plan:\s*(\S+)", code, flags=re.M), ["free"])
+        self.assertEqual(len(re.findall(r"^\s+- type:", code, flags=re.M)), 1)
+        self.assertIn("type: web", code)
+        # Nothing that is paid-only or creates billable resources.
+        for paid in ("databases:", "preDeployCommand", "disk:", "scaling:", "maxShutdownDelaySeconds",
+                     "previews:", "fromDatabase", "type: pserv", "type: worker", "type: cron", "type: keyvalue"):
+            self.assertNotIn(paid, code, paid)
+        self.assertEqual(self.env["DATABASE_URL"], {"sync": "false"})  # Neon, entered in the dashboard
+        self.assertEqual(self.env["TASKPILOT_DB_MIGRATIONS"]["value"], "startup")
+        # Free-tier sizing is explicit.
+        self.assertEqual(self.env["TASKPILOT_CLOUD_MAX_CONCURRENT_JOBS"]["value"], "1")
+        self.assertEqual(self.env["TASKPILOT_DB_POOL_MIN_SIZE"]["value"], "0")
+        self.assertEqual(self.env["TASKPILOT_EMAIL_MODE"]["value"], "resend")
+        self.assertEqual(self.env["TASKPILOT_OUTBOUND_SMTP_BLOCKED"]["value"], "true")
 
     def test_secrets_never_have_literal_values(self) -> None:
         for key in SECRET_KEYS:
@@ -88,18 +106,24 @@ class RenderBlueprintTests(unittest.TestCase):
         for pattern in (r"BEGIN [A-Z ]*PRIVATE KEY", r"postgres(ql)?://", r"\bre_[A-Za-z0-9]{8,}", r"GOCSPX-", r"AIza[0-9A-Za-z_-]{20,}"):
             self.assertIsNone(re.search(pattern, self.text), pattern)
 
-    def test_service_migrates_only_through_pre_deploy(self) -> None:
-        self.assertEqual(self.env["TASKPILOT_DB_MIGRATIONS"]["value"], "external")
+    def test_service_runs_production_cloud_mode(self) -> None:
+        self.assertEqual(self.env["TASKPILOT_DB_MIGRATIONS"]["value"], "startup")
         self.assertEqual(self.env["TASKPILOT_ENV"]["value"], "production")
         self.assertEqual(self.env["TASKPILOT_RUNTIME_MODE"]["value"], "cloud")
 
     def test_blueprint_values_pass_production_validation(self) -> None:
         values = {k: v["value"] for k, v in self.env.items() if "value" in v}
         synthetic = {
-            "DATABASE_URL": "postgresql://tp:synthetic@db.internal:5432/taskpilot",
+            # A Neon-style direct (non-pooler) connection string with TLS required.
+            "DATABASE_URL": "postgresql://tp:synthetic@ep-synthetic-000000.ap-southeast-1.aws.neon.tech/taskpilot?sslmode=require",
             "TASKPILOT_OTP_PEPPER": "p" * 44, "TASKPILOT_CSRF_SECRET": "c" * 44,
             "TASKPILOT_OAUTH_STATE_SECRET": "s" * 44,
-            "TRUSTED_HOSTS": "api.taskpilot.com,taskpilot-api.onrender.com",
+            # Free service domains: the addresses configure-deployment.mjs prints.
+            "WEB_APP_BASE_URL": "https://taskpilot-web.vercel.app",
+            "CORS_ALLOWED_ORIGINS": "https://taskpilot-web.vercel.app",
+            "GOOGLE_OAUTH_REDIRECT_URI": "https://taskpilot-web.vercel.app/api/auth/google/callback",
+            "TRUSTED_HOSTS": "taskpilot-api.onrender.com",
+            "TASKPILOT_TOKEN_ISSUER": "https://taskpilot-api.onrender.com",
             "TASKPILOT_JWT_PRIVATE_KEY_PEM": _pem(), "TASKPILOT_JWT_KEY_ID": "tp-ed25519-2027-01",
             "GOOGLE_OAUTH_CLIENT_ID": "1234567890-synthetic.apps.googleusercontent.com",
             "GOOGLE_OAUTH_CLIENT_SECRET": "synthetic-google-secret",
@@ -111,10 +135,31 @@ class RenderBlueprintTests(unittest.TestCase):
             cfg = load_auth_settings()
             self.assertEqual(cfg.production_problems(), [])
             self.assertEqual(cfg.trusted_proxy_hops, 1)
-        # The planned domains alone are not enough until the onrender.com host is dropped
-        # deliberately: the health check host must be listed explicitly, never by wildcard.
-        with clean_env(**values, **{**synthetic, "TRUSTED_HOSTS": "*.onrender.com,api.taskpilot.com"}):
+            # Host-only __Host- session cookie, first-party on the web origin via the proxy.
+            self.assertEqual(cfg.cookie_name, "__Host-tp_web_session")
+            self.assertIsNone(cfg.cookie_domain)
+            self.assertTrue(cfg.cookie_secure)
+            self.assertEqual(cfg.token_issuer, "https://taskpilot-api.onrender.com")
+        # A public database host without TLS is refused; so is Gmail SMTP (blocked on Render Free).
+        no_tls = synthetic["DATABASE_URL"].split("?")[0]
+        with clean_env(**values, **{**synthetic, "DATABASE_URL": no_tls}):
+            self.assertIn("DATABASE_URL for a database reached over the internet must require TLS "
+                          "(sslmode=require or verify-full)", load_auth_settings().production_problems())
+        gmail = {"TASKPILOT_EMAIL_MODE": "gmail", "GMAIL_SMTP_USER": "sender@example.com", "GMAIL_APP_PASSWORD": "a" * 16}
+        with clean_env(**{**values, **gmail}, **synthetic):
+            cfg = load_auth_settings()
+            self.assertTrue(cfg.outbound_smtp_blocked)
+            self.assertIn("blocks outbound SMTP", cfg.email_delivery_problem())
+            self.assertNotEqual(cfg.production_problems(), [])
+        # Hosts are listed explicitly, never by wildcard.
+        with clean_env(**values, **{**synthetic, "TRUSTED_HOSTS": "*.onrender.com"}):
             self.assertNotEqual(load_auth_settings().production_problems(), [])
+        # Every deployment address is entered in the dashboard (never a fixed old domain).
+        for key in ("WEB_APP_BASE_URL", "CORS_ALLOWED_ORIGINS", "GOOGLE_OAUTH_REDIRECT_URI",
+                    "TRUSTED_HOSTS", "TASKPILOT_TOKEN_ISSUER"):
+            self.assertEqual(self.env[key], {"sync": "false"}, key)
+        self.assertNotIn("taskpilot.com", "\n".join(
+            l for l in self.text.splitlines() if not l.lstrip().startswith("#")))
 
 
 @unittest.skipUnless(VERCEL_JSON.is_file(), "frontend/vercel.json is outside this copy of the backend")
@@ -128,7 +173,14 @@ class VercelConfigTests(unittest.TestCase):
         self.assertEqual(self.cfg["framework"], "vite")
         self.assertEqual(self.cfg["buildCommand"], "npm run build")
         self.assertEqual(self.cfg["outputDirectory"], "dist")
-        self.assertEqual(self.cfg["rewrites"], [{"source": "/((?!assets/).*)", "destination": "/index.html"}])
+        # /api/* is proxied to the API first (first-party cookies); everything else but the
+        # built assets falls back to the SPA.
+        self.assertEqual(self.cfg["rewrites"][0]["source"], "/api/:path*")
+        dest = self.cfg["rewrites"][0]["destination"]
+        self.assertTrue(dest.startswith("https://") and dest.endswith("/api/:path*"), dest)
+        self.assertEqual(self.cfg["rewrites"][1:], [{"source": "/((?!assets/|api/).*)", "destination": "/index.html"}])
+        deployment = json.loads((VERCEL_JSON.parent / "deployment.config.json").read_text(encoding="utf-8"))
+        self.assertEqual(dest, deployment["apiOrigin"] + "/api/:path*")
 
     def test_security_headers(self) -> None:
         self.assertTrue(self.headers["Strict-Transport-Security"].startswith("max-age=63072000"))
@@ -144,8 +196,10 @@ class VercelConfigTests(unittest.TestCase):
         )
         self.assertEqual(csp["default-src"], ["'self'"])
         self.assertEqual(csp["script-src"], ["'self'"])
-        self.assertIn("https://api.taskpilot.com", csp["connect-src"])
-        self.assertIn("https://api.taskpilot.com", csp["img-src"])  # cloud previews
+        api_origin = self.cfg["rewrites"][0]["destination"].removesuffix("/api/:path*")
+        # Direct uploads are the only cross-origin connection; previews are same-origin.
+        self.assertEqual(csp["connect-src"], ["'self'", api_origin])
+        self.assertEqual(csp["img-src"], ["'self'", "data:", "blob:"])
         self.assertEqual(csp["frame-ancestors"], ["'none'"])
         self.assertEqual(csp["object-src"], ["'none'"])
         for directive, sources in csp.items():
@@ -182,6 +236,20 @@ class MigrationModeTests(unittest.TestCase):
     def test_external_mode_needs_postgres(self) -> None:
         with self.assertRaises(RuntimeError):
             db_migrations.require_applied(None, db_migrations.REQUIRED_VERSIONS)
+        with clean_env(TASKPILOT_DB_MIGRATIONS="startup"):
+            self.assertEqual(db_migrations.migrations_mode(), "startup")
+            with self.assertRaises(RuntimeError):
+                db_migrations.prepare_schema(None, db_migrations.REQUIRED_VERSIONS)
+        with clean_env():
+            self.assertFalse(db_migrations.prepare_schema(None, db_migrations.REQUIRED_VERSIONS))  # auto: caller migrates
+
+    def test_pooled_endpoint_is_refused_for_migrations(self) -> None:
+        pooled = "postgresql://tp:pw-123@ep-x-000000-pooler.ap-southeast-1.aws.neon.tech/db?sslmode=require"
+        self.assertTrue(db_migrations.is_pooled_endpoint(pooled))
+        self.assertFalse(db_migrations.is_pooled_endpoint(pooled.replace("-pooler", "")))
+        with self.assertRaises(RuntimeError) as ctx:
+            db_migrations.apply_all(pooled)
+        self.assertNotIn("pw-123", str(ctx.exception))
 
     def test_cli_rejects_incomplete_configuration_without_leaking(self) -> None:
         out, err = io.StringIO(), io.StringIO()
@@ -301,6 +369,36 @@ class MigrationPostgresTests(unittest.TestCase):
 
             db_migrations.apply_all(dsn)
             svc = build_auth_service(settings=cfg)
+            svc.repo.close()
+
+    def test_startup_mode_migrates_once_under_the_lock_then_checks(self) -> None:
+        dsn = self.fresh_db()
+        cfg = production_settings(database_url=dsn)
+        self.addCleanup(db_migrations._startup_done.clear)
+        with patch.dict(os.environ, {"TASKPILOT_DB_MIGRATIONS": "startup"}):
+            # Two processes starting at once (an old and a new instance during a deploy):
+            # simulated by two threads with separate "process" state.
+            errors = []
+
+            def start() -> None:
+                try:
+                    db_migrations._startup_done.discard(dsn)
+                    self.assertTrue(db_migrations.prepare_schema(dsn, db_migrations.REQUIRED_VERSIONS))
+                except Exception as exc:  # pragma: no cover - reported below
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=start) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(120)
+            self.assertEqual(errors, [])
+            with psycopg.connect(dsn) as conn:
+                rows = conn.execute("SELECT version, COUNT(*) FROM schema_migrations GROUP BY version").fetchall()
+            self.assertEqual(sorted(rows), [(v, 1) for v in sorted(db_migrations.REQUIRED_VERSIONS)])
+            # The service then starts normally and never runs its own unlocked migration.
+            with patch("auth.db.PostgresAuthRepository.apply_migrations", side_effect=AssertionError("unlocked")):
+                svc = build_auth_service(settings=cfg)
             svc.repo.close()
 
     def test_auto_mode_unchanged(self) -> None:

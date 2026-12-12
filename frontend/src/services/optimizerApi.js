@@ -69,7 +69,9 @@ export async function optimizeCode({ code, language = 'Auto Detect', context = '
   }
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 65000); // 65s timeout
+  // 110 s: a sleeping free-tier API wakes in about a minute, and the web host's proxy
+  // allows 120 s per request.
+  const timeoutId = setTimeout(() => controller.abort(), 110000);
 
   try {
     const response = await fetch(url, {

@@ -116,6 +116,9 @@ def verify_pkce_s256(code_verifier: str, expected_challenge: str) -> bool:
     return hmac.compare_digest(computed, expected_challenge)
 
 
+CLOUD_UPLOAD_AUDIENCE = "taskpilot-cloud-upload"
+CLOUD_UPLOAD_TOKEN_USE = "cloud_upload"
+
 _PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 _CLIENT_STATE_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 
@@ -341,6 +344,38 @@ class EdDSAKeyManager:
             "email": email,
             "sid": session_id,
             "token_use": "desktop_access",
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(seconds=ttl_seconds)).timestamp()),
+            "jti": secrets.token_hex(16),
+        }
+        return jwt.encode(
+            payload,
+            self._private_key,
+            algorithm="EdDSA",
+            headers={"kid": self.key_id, "typ": "JWT"},
+        )
+
+    def issue_cloud_upload_token(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        job_id: str,
+        ttl_seconds: int,
+        issuer: str,
+    ) -> str:
+        """Short-lived token that authorizes uploads into ONE cloud job of ONE web session.
+
+        Its own audience keeps it out of every other check: the API's bearer authentication
+        (aud taskpilot-api) and the desktop offline verifier both reject it."""
+        now = utcnow()
+        payload = {
+            "iss": issuer,
+            "aud": CLOUD_UPLOAD_AUDIENCE,
+            "sub": user_id,
+            "sid": session_id,
+            "job": job_id,
+            "token_use": CLOUD_UPLOAD_TOKEN_USE,
             "iat": int(now.timestamp()),
             "exp": int((now + timedelta(seconds=ttl_seconds)).timestamp()),
             "jti": secrets.token_hex(16),

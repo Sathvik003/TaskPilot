@@ -110,6 +110,9 @@ DEFAULT_DEV_ORIGINS: Tuple[str, ...] = (
     "http://127.0.0.1:5174",
 )
 
+# Development-only "iss" label; production must configure TASKPILOT_TOKEN_ISSUER.
+DEFAULT_TOKEN_ISSUER = "https://api.taskpilot.com"
+
 DEFAULT_TRUSTED_HOSTS: Tuple[str, ...] = (
     "localhost",
     "127.0.0.1",
@@ -183,6 +186,18 @@ class AuthSettings:
     # False when TASKPILOT_OAUTH_STATE_SECRET was missing and the OTP pepper was reused
     # (acceptable in development only).
     oauth_state_secret_configured: bool = field(default=True, repr=False)
+    # The "iss" claim of every token this server signs and verifies (desktop access tokens,
+    # offline leases, cloud upload tokens). Production sets TASKPILOT_TOKEN_ISSUER to the
+    # public API origin (the host desktop clients fetch /api/auth/jwks from); the default
+    # is a development-only label.
+    token_issuer: str = DEFAULT_TOKEN_ISSUER
+    token_issuer_configured: bool = False
+    # Lifetime of the job-scoped token that lets the web app upload straight to the API
+    # host (bypassing the same-origin proxy and its request-size limits).
+    cloud_upload_token_ttl_seconds: int = 600
+    # Set where the host blocks outbound SMTP (Render Free blocks ports 25, 465 and 587):
+    # Gmail SMTP mode can never deliver there, so it is refused up front.
+    outbound_smtp_blocked: bool = False
 
     @property
     def is_production(self) -> bool:
@@ -219,6 +234,11 @@ class AuthSettings:
             problems.append("DATABASE_URL")
         elif not str(self.database_url).startswith(("postgresql://", "postgres://")):
             problems.append("DATABASE_URL must be a PostgreSQL URL")
+        elif not _database_tls_ok(str(self.database_url)):
+            problems.append(
+                "DATABASE_URL for a database reached over the internet must require TLS "
+                "(sslmode=require or verify-full)"
+            )
 
         # Secrets: present, not development fallbacks, long enough and distinct.
         if self.test_ephemeral_secrets:
@@ -259,16 +279,41 @@ class AuthSettings:
             problems.append("GOOGLE_OAUTH_CLIENT_ID")
         if _is_placeholder(self.google_client_secret):
             problems.append("GOOGLE_OAUTH_CLIENT_SECRET")
+        # The callback is served either directly by a trusted API host or, when the web app
+        # proxies /api/* to the API (free *.vercel.app + *.onrender.com deployment), by the
+        # web origin itself so the sign-in cookies stay first-party.
         redirect = urlsplit(self.google_redirect_uri or "")
+        web = urlsplit(self.web_app_base_url or "")
+        redirect_origin = f"{redirect.scheme}://{redirect.netloc}"
         if (
             redirect.scheme != "https"
             or not redirect.hostname
-            or redirect.hostname not in self.trusted_hosts
+            or not (redirect.hostname in self.trusted_hosts
+                    or (redirect_origin == self.web_app_base_url and _is_public_https_origin(self.web_app_base_url)))
             or redirect.path != "/api/auth/google/callback"
             or redirect.query
             or redirect.fragment
         ):
-            problems.append("GOOGLE_OAUTH_REDIRECT_URI must be https://<trusted API host>/api/auth/google/callback")
+            problems.append(
+                "GOOGLE_OAUTH_REDIRECT_URI must be https://<trusted API host or WEB_APP_BASE_URL host>"
+                "/api/auth/google/callback"
+            )
+
+        # Token issuer: explicit, and the https origin of a trusted API host (desktop clients
+        # verify "iss" and fetch the JWKS from that origin).
+        issuer = urlsplit(self.token_issuer or "")
+        if not self.token_issuer_configured:
+            problems.append("TASKPILOT_TOKEN_ISSUER")
+        elif (
+            issuer.scheme != "https"
+            or not issuer.hostname
+            or issuer.hostname not in self.trusted_hosts
+            or issuer.path not in ("",)
+            or issuer.query
+            or issuer.fragment
+            or issuer.username
+        ):
+            problems.append("TASKPILOT_TOKEN_ISSUER must be https://<trusted API host> (an origin, no path)")
 
         # Browser-facing origins and hosts: explicit, https only, never local.
         if not self.cors_allowed_origins:
@@ -295,8 +340,19 @@ class AuthSettings:
             problems.append("session cookie SameSite must be Lax or Strict")
         if self.cookie_domain:
             domain = self.cookie_domain.lstrip(".").lower()
-            if "." not in domain or not any(h == domain or h.endswith("." + domain) for h in self.trusted_hosts):
-                problems.append("TASKPILOT_COOKIE_DOMAIN must be a parent domain of a trusted API host")
+            web_host = (web.hostname or "").lower()
+            if (
+                "." not in domain
+                or domain in SHARED_HOSTING_SUFFIXES
+                or not any(h == domain or h.endswith("." + domain) for h in self.trusted_hosts)
+                or not (web_host == domain or web_host.endswith("." + domain))
+            ):
+                problems.append(
+                    "TASKPILOT_COOKIE_DOMAIN must be a registrable parent domain of both the web app "
+                    "and a trusted API host (leave it empty when the web app proxies /api)"
+                )
+        if self.cookie_name.startswith("__Host-") and (self.cookie_domain or not self.cookie_secure):
+            problems.append("a __Host- session cookie must be Secure and have no TASKPILOT_COOKIE_DOMAIN")
         return problems
 
     def email_delivery_problem(self) -> Optional[str]:
@@ -326,6 +382,11 @@ class AuthSettings:
         return None
 
     def _gmail_problem(self) -> Optional[str]:
+        if self.outbound_smtp_blocked:
+            return (
+                "Gmail SMTP cannot be used here: this host blocks outbound SMTP "
+                "(TASKPILOT_OUTBOUND_SMTP_BLOCKED). Use TASKPILOT_EMAIL_MODE=resend (HTTPS API)."
+            )
         user = (self.gmail_smtp_user or "").strip()
         if _is_placeholder(user) or user.lower() == _GMAIL_USER_PLACEHOLDER:
             return "GMAIL_SMTP_USER is not set in backend/.env (the Gmail address that sends the emails)."
@@ -377,6 +438,9 @@ class AuthSettings:
 
 
 DEV_JWT_KEY_FILENAME = "dev_jwt_ed25519.pem"
+# Public-suffix hosting domains: every customer gets its own site under them, so a cookie
+# can never be shared across them (browsers reject Domain=vercel.app / onrender.com).
+SHARED_HOSTING_SUFFIXES = frozenset({"vercel.app", "onrender.com"})
 # Covers auth.crypto.DEV_KEY_ID_PREFIX ("tp-dev-ed25519-"); kept here to avoid an import cycle.
 DEV_KEY_ID_PREFIX = "tp-dev-"
 MIN_SECRET_LENGTH = 32
@@ -395,6 +459,23 @@ def _is_public_https_origin(origin: Optional[str]) -> bool:
         and not parts.query
         and not parts.username
     )
+
+
+def _database_tls_ok(database_url: str) -> bool:
+    """A host name with a dot is reached over public DNS (for example Neon); it must use
+    TLS. Private-network host names (Render internal: no dot; *.internal, *.local) and local
+    hosts are exempt."""
+    from urllib.parse import parse_qs
+
+    try:
+        parts = urlsplit(database_url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    if not host or "." not in host or host in _LOCAL_HOSTS or host.endswith((".internal", ".local")):
+        return True
+    mode = (parse_qs(parts.query).get("sslmode") or [""])[-1].lower()
+    return mode in ("require", "verify-ca", "verify-full")
 
 
 def _looks_like_dev_key_path(path: str) -> bool:
@@ -488,6 +569,9 @@ def load_auth_settings() -> AuthSettings:
     origins = _parse_csv(os.getenv("CORS_ALLOWED_ORIGINS"), () if production_like else DEFAULT_DEV_ORIGINS)
     hosts = _parse_csv(os.getenv("TRUSTED_HOSTS"), () if production_like else DEFAULT_TRUSTED_HOSTS)
 
+    raw_issuer = (os.getenv("TASKPILOT_TOKEN_ISSUER") or "").strip().rstrip("/")
+    issuer_configured = bool(raw_issuer) and not _is_placeholder(raw_issuer)
+
     db_url = (os.getenv("DATABASE_URL") or "").strip() or None
     sqlite_auth_db = (os.getenv("TASKPILOT_AUTH_SQLITE_PATH") or "").strip() or None
 
@@ -546,6 +630,10 @@ def load_auth_settings() -> AuthSettings:
         jwt_dev_key_path=resolve_dev_jwt_key_path(env, bool(jwt_priv)),
         jwt_private_key_path=key_path,
         oauth_state_secret_configured=oauth_configured,
+        token_issuer=raw_issuer if issuer_configured else DEFAULT_TOKEN_ISSUER,
+        token_issuer_configured=issuer_configured,
+        cloud_upload_token_ttl_seconds=int(os.getenv("TASKPILOT_CLOUD_UPLOAD_TOKEN_TTL_SECONDS") or "600"),
+        outbound_smtp_blocked=_parse_bool(os.getenv("TASKPILOT_OUTBOUND_SMTP_BLOCKED"), False),
     )
     return settings
 

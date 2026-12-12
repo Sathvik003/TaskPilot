@@ -13,10 +13,10 @@ import mimetypes
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from auth.dependencies import get_current_principal, require_csrf
+from auth.dependencies import get_auth_service, get_current_principal, require_cloud_upload_auth, require_csrf
 
 from .service import KINDS, CloudJobError, CloudService, get_cloud_service
 from .storage import UploadRejected
@@ -97,10 +97,29 @@ def delete_job(job_id: str, principal=Depends(require_csrf), svc: CloudService =
         raise _fail(exc) from None
 
 
+@router.post("/jobs/{job_id}/upload-token")
+def create_upload_token(job_id: str, principal=Depends(require_csrf), svc: CloudService = Depends(get_cloud_service),
+                        auth=Depends(get_auth_service)):
+    """Job-scoped, short-lived token so the web app can PUT files straight to the API host
+    (the same-origin web proxy has request-size limits). Web sessions only; the job must
+    belong to the signed-in user (another user's job answers 404)."""
+    if principal.auth_scheme != "web_cookie":
+        raise HTTPException(status_code=400, detail="Upload tokens are only issued to web sessions.")
+    try:
+        svc.get_job(user_id=_uid(principal), job_id=job_id)
+    except CloudJobError as exc:
+        raise _fail(exc) from None
+    return JSONResponse(
+        auth.issue_cloud_upload_token(user_id=_uid(principal), session_id=principal.session_id, job_id=job_id),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @router.put("/jobs/{job_id}/files")
 async def upload_file(job_id: str, request: Request, name: str = Query(..., min_length=1, max_length=512),
-                      principal=Depends(require_csrf), svc: CloudService = Depends(get_cloud_service)):
-    """Streams ONE explicitly selected browser file (raw request body) into the job."""
+                      principal=Depends(require_cloud_upload_auth), svc: CloudService = Depends(get_cloud_service)):
+    """Streams ONE explicitly selected browser file (raw request body) into the job.
+    Authenticated by session (+CSRF) or by that job's upload token."""
     raw_len = request.headers.get("content-length")
     try:
         length = int(raw_len) if raw_len is not None else None

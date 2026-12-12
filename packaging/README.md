@@ -23,8 +23,11 @@ This runs `node ../packaging/build-desktop.mjs`, which:
 Output: `%LOCALAPPDATA%\TaskPilot-build\release-production\TaskPilot-Setup-<version>.exe`.
 Options: `--skip-frontend`, `--skip-backend` (reuse the previous output), `--out <folder>`.
 
-The installed app always uses `https://api.taskpilot.com` and runs its backend in verify-only
-mode. Nothing in the environment can change the API, the renderer, the backend executable or
+The installed app uses the API origin from `frontend/deployment.config.json`, baked in at build
+time (for example `https://<service>.onrender.com`). That origin is also the token issuer it
+verifies. Its backend runs in verify-only mode. A production build refuses the committed
+`*.invalid` placeholders, so run `node frontend/scripts/configure-deployment.mjs --web … --api …`
+first. Nothing in the environment can change the API, the renderer, the backend executable or
 the port.
 
 ## What the installer does

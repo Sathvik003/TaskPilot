@@ -26,7 +26,7 @@ const os = require('node:os');
 const { createPkcePair, createState } = require('./pkce.cjs');
 const { startLoopbackCallback } = require('./loopbackServer.cjs');
 const { CloudHttpError, CloudNetworkError } = require('./cloudClient.cjs');
-const { decodeJwtPayload, sanitizeJwks, verifyJwt } = require('./jwtVerify.cjs');
+const { ISSUER, decodeJwtPayload, sanitizeJwks, verifyJwt } = require('./jwtVerify.cjs');
 const { LEASE_AUDIENCE, LEASE_TOKEN_USE, detectClockRollback, evaluateOfflineGrace } = require('./offlinePolicy.cjs');
 
 const REFRESH_MARGIN_MS = 60_000;
@@ -129,6 +129,7 @@ class AuthManager {
   #timers;
   #loopbackTimeoutMs;
   #log;
+  #issuer;
 
   #record = null; // persisted part (refresh token, lease, jwks, profile, times)
   #access = null; // { token, expMs } — memory only
@@ -155,6 +156,7 @@ class AuthManager {
     timers = { setTimeout, clearTimeout, setInterval, clearInterval },
     loopbackTimeoutMs,
     log = () => {},
+    issuer = ISSUER,
   }) {
     this.#cloud = cloud;
     this.#store = store;
@@ -165,6 +167,7 @@ class AuthManager {
     this.#timers = timers;
     this.#loopbackTimeoutMs = loopbackTimeoutMs;
     this.#log = log;
+    this.#issuer = issuer;
     this.#status = {
       state: 'loading',
       mode: null,
@@ -214,7 +217,7 @@ class AuthManager {
       return this.#access.token;
     }
     if (this.#status.mode === 'offline' && this.#record.lease) {
-      const ev = evaluateOfflineGrace({ record: this.#record, nowMs: this.#now() });
+      const ev = evaluateOfflineGrace({ record: this.#record, nowMs: this.#now(), issuer: this.#issuer });
       return ev.allowed ? this.#record.lease : null;
     }
     return null;
@@ -321,7 +324,7 @@ class AuthManager {
   }
 
   #evaluateOffline() {
-    const ev = evaluateOfflineGrace({ record: this.#record, nowMs: this.#now() });
+    const ev = evaluateOfflineGrace({ record: this.#record, nowMs: this.#now(), issuer: this.#issuer });
     if (ev.allowed) {
       this.#setStatus({
         state: 'authenticated',
@@ -431,7 +434,7 @@ class AuthManager {
     let leaseClaims = null;
     try {
       const unverified = decodeJwtPayload(lease);
-      leaseClaims = verifyJwt(lease, jwks, { audience: LEASE_AUDIENCE, tokenUse: LEASE_TOKEN_USE, nowSeconds: unverified.iat });
+      leaseClaims = verifyJwt(lease, jwks, { audience: LEASE_AUDIENCE, tokenUse: LEASE_TOKEN_USE, nowSeconds: unverified.iat, issuer: this.#issuer });
       if (leaseClaims.sub !== resp.user.id || leaseClaims.sid !== resp.session_id) leaseClaims = null;
     } catch {
       leaseClaims = null;

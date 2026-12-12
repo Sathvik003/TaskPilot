@@ -87,11 +87,14 @@ def _make_settings(**overrides: Any) -> AuthSettings:
 
 
 # Phase 4: the browser-facing settings a valid staging/production deployment must have.
+# Free service domains: the web app proxies /api/* (and the Google callback) to the API.
 PRODUCTION_SITE: Dict[str, Any] = {
-    "google_redirect_uri": "https://api.taskpilot.com/api/auth/google/callback",
-    "cors_allowed_origins": ("https://app.taskpilot.com",),
-    "trusted_hosts": ("api.taskpilot.com",),
-    "web_app_base_url": "https://app.taskpilot.com",
+    "google_redirect_uri": "https://taskpilot-web.vercel.app/api/auth/google/callback",
+    "cors_allowed_origins": ("https://taskpilot-web.vercel.app",),
+    "trusted_hosts": ("taskpilot-api.onrender.com",),
+    "web_app_base_url": "https://taskpilot-web.vercel.app",
+    "token_issuer": "https://taskpilot-api.onrender.com",
+    "token_issuer_configured": True,
     "oauth_state_secret_configured": True,
 }
 
@@ -319,7 +322,7 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
             email_mode="resend",
             resend_api_key="re_live_mocked_unit_key",
             resend_from_email="noreply@taskpilot.com",
-            database_url="postgresql://user:pass@db.example.com:5432/taskpilot",
+            database_url="postgresql://user:pass@db.example.com:5432/taskpilot?sslmode=require",
             jwt_private_key_pem=pem,
             cookie_secure=True,
             test_ephemeral_secrets=False,
@@ -1197,7 +1200,7 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
             format=serialization.PrivateFormat.PKCS8,
             encryption_algorithm=serialization.NoEncryption(),
         ).decode("utf-8")
-        prod = dict(env="production", database_url="postgresql://u:p@db.example.com:5432/tp",
+        prod = dict(env="production", database_url="postgresql://u:p@db.example.com:5432/tp?sslmode=require",
                     jwt_private_key_pem=pem, cookie_secure=True, test_ephemeral_secrets=False, **PRODUCTION_SITE)
         _gmail_settings(**prod).validate_for_startup()
         with self.assertRaises(RuntimeError):

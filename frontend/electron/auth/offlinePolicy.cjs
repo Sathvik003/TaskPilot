@@ -39,9 +39,10 @@ function detectClockRollback({ nowMs, lastSeenLocalMs, lastOnlineLocalMs }) {
  * @param {object} p
  * @param {object} p.record  { lease, jwks, user: {id}, sessionId, lastOnline: {serverMs, localMs}, lastSeenLocalMs }
  * @param {number} p.nowMs   current local time
+ * @param {string} [p.issuer] expected `iss` (the configured token issuer)
  * @returns {{allowed: boolean, reason: string|null, message: string|null, remainingMs: number, expiresAtLocalMs: number|null}}
  */
-function evaluateOfflineGrace({ record, nowMs }) {
+function evaluateOfflineGrace({ record, nowMs, issuer }) {
   const deny = (reason) => ({ allowed: false, reason, message: REASONS[reason], remainingMs: 0, expiresAtLocalMs: null });
   if (!record || !record.lease || !record.jwks || !record.lastOnline || !record.user || !record.sessionId) {
     return deny('no_lease');
@@ -60,6 +61,7 @@ function evaluateOfflineGrace({ record, nowMs }) {
       audience: LEASE_AUDIENCE,
       tokenUse: LEASE_TOKEN_USE,
       nowSeconds: Math.floor(estServerNowMs / 1000),
+      ...(issuer ? { issuer } : {}),
     });
   } catch (err) {
     return deny(err && err.code === 'expired' ? 'lease_expired' : 'lease_invalid');

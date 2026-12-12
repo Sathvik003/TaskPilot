@@ -426,6 +426,8 @@ function startAuth(isTrustedSender) {
       await shell.openExternal(url);
     },
     log: (msg) => log(`auth: ${msg}`),
+    // Offline leases must carry the configured issuer (production: the API origin).
+    issuer: config.tokenIssuer,
   });
   registerAuthIpc({
     ipcMain,
