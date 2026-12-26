@@ -17,7 +17,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { app, BrowserWindow, clipboard, dialog, ipcMain, protocol, safeStorage, session, shell } = require('electron');
 
-const { resolveDesktopConfig } = require('./config.cjs');
+const { localDataBase, resolveDesktopConfig } = require('./config.cjs');
 const { BackendSupervisor, createBackendSpec } = require('./backendSupervisor.cjs');
 const { installAppProtocol, registerAppScheme } = require('./appProtocol.cjs');
 const { runQuitFlow } = require('./shutdownCoordinator.cjs');
@@ -63,8 +63,13 @@ try {
   config = resolveDesktopConfig(process.env, {
     packaged: app.isPackaged,
     resourcesPath: process.resourcesPath,
-    // %LOCALAPPDATA% from the Windows known folder (sibling of Roaming), not from the environment.
-    localAppData: path.join(path.dirname(app.getPath('appData')), 'Local'),
+    // The per-user data folder from the operating system's own folders (Windows: the Local
+    // sibling of Roaming AppData; macOS: Application Support; Linux: ~/.local/share).
+    localAppData: localDataBase(process.platform, {
+      appData: app.getPath('appData'),
+      home: app.getPath('home'),
+      env: process.env,
+    }),
     buildInfo: readBuildInfo(),
   });
 } catch (err) {
@@ -72,7 +77,7 @@ try {
 }
 if (config && config.userDataDir) app.setPath('userData', config.userDataDir);
 if (config && config.packaged) {
-  app.setAppUserModelId('com.taskpilot.desktop');
+  if (process.platform === 'win32') app.setAppUserModelId('com.taskpilot.desktop');
   if (config.buildProfile === 'production' && (app.commandLine.hasSwitch('remote-debugging-port') || app.commandLine.hasSwitch('remote-debugging-pipe'))) {
     // The installed app never runs with a debugging endpoint open.
     app.exit(1);

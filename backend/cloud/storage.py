@@ -154,6 +154,27 @@ class JobStorage:
             raise
         return f"{INPUT}/{rel_path}", size, digest.hexdigest()
 
+    def ensure_input_dir(self, user_id: str, job_id: str, rel_path: str) -> bool:
+        """Creates input/<rel_path> as a directory (a folder the browser reported, so empty
+        folders can be detected). rel_path must already be sanitized. Returns False when a
+        file already occupies that path or one of its parents."""
+        self.resolve_key(user_id, job_id, f"{INPUT}/{rel_path}")  # containment check
+        base = self.area(user_id, job_id, INPUT)
+        target = base / PurePosixPath(rel_path)
+        probe = base
+        for part in PurePosixPath(rel_path).parts:
+            probe = probe / part
+            if probe.exists() and not probe.is_dir():
+                return False
+        target.mkdir(parents=True, exist_ok=True)
+        return True
+
+    def count_input_dirs(self, user_id: str, job_id: str) -> int:
+        base = self.area(user_id, job_id, INPUT)
+        if not base.exists():
+            return 0
+        return sum(len(dirs) for _, dirs, _ in os.walk(base))
+
     def purge_job(self, user_id: str, job_id: str) -> None:
         path = self.job_dir(user_id, job_id)
         if path.exists():

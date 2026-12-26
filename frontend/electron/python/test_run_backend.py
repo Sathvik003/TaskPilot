@@ -693,5 +693,83 @@ class RunnerEndToEndTests(unittest.TestCase):
         self.assertTrue(self.marker("eof"))
 
 
+class DesktopModeTests(unittest.TestCase):
+    """Phase 4: the runner always serves the desktop app, never the cloud service."""
+
+    def test_pin_overrides_cloud_settings_and_reports_only_names(self):
+        env = {"TASKPILOT_RUNTIME_MODE": "cloud", "DATABASE_URL": "postgresql://u:pw@remote/db", "OTHER": "x"}
+        changed = rb.pin_desktop_environment(env)
+        self.assertEqual(changed, ["DATABASE_URL", "TASKPILOT_RUNTIME_MODE"])
+        self.assertEqual(env["TASKPILOT_RUNTIME_MODE"], "desktop")
+        self.assertEqual(env["DATABASE_URL"], "")
+        self.assertEqual(env["TASKPILOT_DB_MIGRATIONS"], "auto")
+        self.assertEqual(env["OTHER"], "x")
+        self.assertNotIn("pw", " ".join(changed))
+
+    def test_pin_is_quiet_when_already_desktop(self):
+        env = dict(rb.DESKTOP_PINNED_ENV)
+        self.assertEqual(rb.pin_desktop_environment(env), [])
+        self.assertEqual(rb.pin_desktop_environment({}), [])
+
+    def test_assert_desktop_app_refuses_cloud_routes(self):
+        class Route:
+            def __init__(self, path):
+                self.path = path
+
+        class App:
+            def __init__(self, *paths):
+                self.routes = [Route(p) for p in paths]
+
+        rb.assert_desktop_app(App("/", "/health", "/organizer/scan", "/api/auth/me", "/api/cloudy"))
+        for bad in ("/api/cloud", "/api/cloud/jobs", "/api/cloud/jobs/{job_id}/export"):
+            with self.assertRaises(RuntimeError):
+                rb.assert_desktop_app(App("/health", bad))
+        rb.assert_desktop_app(object())  # no routes: nothing to refuse
+
+    def test_assert_desktop_app_sees_routes_inside_included_routers(self):
+        from fastapi import APIRouter, FastAPI
+
+        local = APIRouter()
+
+        @local.post("/scan")
+        def scan():
+            return {}
+
+        desktop = FastAPI()
+        desktop.include_router(local, prefix="/organizer")
+        rb.assert_desktop_app(desktop)
+        self.assertIn("/organizer/scan", list(rb._route_paths(desktop.routes)))
+
+        cloud = APIRouter(prefix="/api/cloud")
+
+        @cloud.post("/jobs/{job_id}/analyze")
+        def analyze(job_id: str):
+            return {}
+
+        outer = APIRouter()
+        outer.include_router(cloud)
+        app = FastAPI()
+        app.include_router(outer)
+        with self.assertRaises(RuntimeError):
+            rb.assert_desktop_app(app)
+
+    def test_cloud_routes_are_refused_even_when_their_paths_cannot_be_listed(self):
+        from fastapi import FastAPI
+
+        app = FastAPI()
+
+        @app.get("/api/cloud/jobs")
+        def jobs():
+            return []
+
+        original = rb._route_paths
+        rb._route_paths = lambda routes, *a, **k: iter(())  # only the matches() probe remains
+        try:
+            with self.assertRaises(RuntimeError):
+                rb.assert_desktop_app(app)
+        finally:
+            rb._route_paths = original
+
+
 if __name__ == "__main__":
     unittest.main()

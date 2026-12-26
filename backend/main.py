@@ -12,7 +12,7 @@ from auth.routes import router as auth_router
 from local_data.authz import require_desktop_user
 from local_data.identity import LocalIdentityMiddleware
 from local_data.routes import router as local_data_router
-from security_headers import SecurityHeadersMiddleware
+from security_headers import SecurityHeadersMiddleware, install_access_log_redaction
 
 _AUTH_SETTINGS = load_auth_settings()
 
@@ -24,6 +24,7 @@ def build_app(settings=_AUTH_SETTINGS) -> FastAPI:
     cloud: authentication, /api/cloud (uploaded-file processing) and /api/optimize only;
            no route can reach the server's own filesystem paths.
     """
+    install_access_log_redaction()  # no OAuth codes/state in access logs
     if desktop_verify.packaged_build() and settings.runtime_mode != "desktop":
         raise RuntimeError("The packaged TaskPilot backend runs only in desktop mode.")
     if settings.runtime_mode == "cloud":

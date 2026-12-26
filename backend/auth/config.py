@@ -98,9 +98,12 @@ def _normalize_app_password(raw: Optional[str]) -> Optional[str]:
     return cleaned or None
 
 
-EMAIL_MODES: Tuple[str, ...] = ("gmail", "resend", "mock")
-REAL_EMAIL_MODES: Tuple[str, ...] = ("gmail", "resend")
+EMAIL_MODES: Tuple[str, ...] = ("gmail", "resend", "brevo", "mock")
+REAL_EMAIL_MODES: Tuple[str, ...] = ("gmail", "resend", "brevo")
 _GMAIL_USER_PLACEHOLDER = "yourgmail@gmail.com"
+# Brevo issues SMTP keys ("xsmtpsib-...") and API keys; only an API key works with its HTTPS API.
+_BREVO_SMTP_KEY_PREFIX = "xsmtpsib-"
+_BREVO_SENDER_NAME_MAX = 70
 
 
 DEFAULT_DEV_ORIGINS: Tuple[str, ...] = (
@@ -177,6 +180,11 @@ class AuthSettings:
     gmail_app_password: Optional[str] = field(default=None, repr=False)
     gmail_smtp_host: str = "smtp.gmail.com"
     gmail_smtp_port: int = 587
+    # Brevo transactional email over HTTPS (TASKPILOT_EMAIL_MODE=brevo). The API key is
+    # excluded from repr(); the sender address must be verified in the Brevo account.
+    brevo_api_key: Optional[str] = field(default=None, repr=False)
+    brevo_sender_email: Optional[str] = None
+    brevo_sender_name: str = "TaskPilot"
     # Development only: where the persistent per-user Ed25519 signing key lives when no
     # TASKPILOT_JWT_PRIVATE_KEY_PEM/PATH is configured (always outside the repository).
     jwt_dev_key_path: Optional[str] = None
@@ -211,7 +219,7 @@ class AuthSettings:
             raise ValueError(f"Unsupported TASKPILOT_RUNTIME_MODE: {self.runtime_mode}")
         if self.email_mode not in EMAIL_MODES:
             raise ValueError(
-                f"Unsupported TASKPILOT_EMAIL_MODE: {self.email_mode} (use one of: gmail, resend; mock is tests-only)"
+                f"Unsupported TASKPILOT_EMAIL_MODE: {self.email_mode} (use one of: gmail, resend, brevo; mock is tests-only)"
             )
 
         # Outside production a missing/invalid email setup does NOT stop the backend
@@ -271,7 +279,8 @@ class AuthSettings:
         if self.email_mode not in REAL_EMAIL_MODES or self.email_delivery_problem():
             problems.append(
                 "TASKPILOT_EMAIL_MODE=gmail (GMAIL_SMTP_USER, GMAIL_APP_PASSWORD) "
-                "or TASKPILOT_EMAIL_MODE=resend (RESEND_API_KEY, RESEND_FROM_EMAIL)"
+                "or TASKPILOT_EMAIL_MODE=resend (RESEND_API_KEY, RESEND_FROM_EMAIL) "
+                "or TASKPILOT_EMAIL_MODE=brevo (BREVO_API_KEY, BREVO_SENDER_EMAIL)"
             )
 
         # Google sign-in: real credentials and an https callback on a trusted API host.
@@ -369,6 +378,8 @@ class AuthSettings:
             )
         if self.email_mode == "gmail":
             return self._gmail_problem()
+        if self.email_mode == "brevo":
+            return self._brevo_problem()
         if self.email_mode != "resend":
             return f"Unsupported TASKPILOT_EMAIL_MODE: {self.email_mode}"
         if _is_placeholder(self.resend_api_key):
@@ -379,6 +390,25 @@ class AuthSettings:
             return "RESEND_FROM_EMAIL is not set in backend/.env."
         if "@" not in str(self.resend_from_email):
             return "RESEND_FROM_EMAIL must be a sender address, e.g. TaskPilot <onboarding@resend.dev>."
+        return None
+
+    def _brevo_problem(self) -> Optional[str]:
+        key = (self.brevo_api_key or "").strip()
+        if _is_placeholder(key):
+            return "BREVO_API_KEY is not set (a Brevo API key from SMTP & API > API keys)."
+        if key.startswith(_BREVO_SMTP_KEY_PREFIX):
+            return "BREVO_API_KEY is a Brevo SMTP key; TaskPilot uses Brevo's HTTPS API and needs an API key."
+        if any(ch.isspace() for ch in key):
+            return "BREVO_API_KEY must not contain spaces or line breaks."
+        sender = (self.brevo_sender_email or "").strip()
+        if _is_placeholder(sender):
+            return "BREVO_SENDER_EMAIL is not set (a sender address verified in your Brevo account)."
+        local, _, domain = sender.partition("@")
+        if not local or "." not in domain or any(ch.isspace() or ch in "<>\"," for ch in sender):
+            return "BREVO_SENDER_EMAIL must be a plain email address, e.g. taskpilot.sender@gmail.com."
+        name = self.brevo_sender_name
+        if not name.strip() or len(name) > _BREVO_SENDER_NAME_MAX or any(ch in name for ch in "\r\n"):
+            return f"BREVO_SENDER_NAME must be 1-{_BREVO_SENDER_NAME_MAX} characters on one line."
         return None
 
     def _gmail_problem(self) -> Optional[str]:
@@ -533,7 +563,7 @@ def load_auth_settings() -> AuthSettings:
     """Builds AuthSettings from current process environment."""
     env = (os.getenv("TASKPILOT_ENV") or "development").strip().lower()
     runtime_mode = (os.getenv("TASKPILOT_RUNTIME_MODE") or "desktop").strip().lower()
-    # Real delivery is the default; "gmail" or "resend" select the provider and
+    # Real delivery is the default; "gmail", "resend" or "brevo" select the provider and
     # "mock" is accepted only together with TASKPILOT_ENV=test.
     email_mode = (os.getenv("TASKPILOT_EMAIL_MODE") or "resend").strip().lower()
 
@@ -627,6 +657,9 @@ def load_auth_settings() -> AuthSettings:
         gmail_app_password=_normalize_app_password(os.getenv("GMAIL_APP_PASSWORD")),
         gmail_smtp_host=(os.getenv("GMAIL_SMTP_HOST") or "smtp.gmail.com").strip(),
         gmail_smtp_port=_parse_port(os.getenv("GMAIL_SMTP_PORT"), 587),
+        brevo_api_key=(os.getenv("BREVO_API_KEY") or "").strip() or None,
+        brevo_sender_email=(os.getenv("BREVO_SENDER_EMAIL") or "").strip() or None,
+        brevo_sender_name=(os.getenv("BREVO_SENDER_NAME") or "TaskPilot").strip(),
         jwt_dev_key_path=resolve_dev_jwt_key_path(env, bool(jwt_priv)),
         jwt_private_key_path=key_path,
         oauth_state_secret_configured=oauth_configured,

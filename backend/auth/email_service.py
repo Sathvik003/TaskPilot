@@ -1,8 +1,8 @@
 """
 TaskPilot Email Provider Abstraction
 -----------------------------------
-Providers: Gmail SMTP (TASKPILOT_EMAIL_MODE=gmail), Resend (=resend), and an in-memory
-mock for automated tests only (=mock with TASKPILOT_ENV=test).
+Providers: Gmail SMTP (TASKPILOT_EMAIL_MODE=gmail), Resend (=resend), Brevo's HTTPS API
+(=brevo), and an in-memory mock for automated tests only (=mock with TASKPILOT_ENV=test).
 Never logs OTP codes, API keys, app passwords, recipient addresses or email content.
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import html as html_lib
 import logging
+import re
 import smtplib
 import socket
 import ssl
@@ -89,13 +90,48 @@ class EmailDeliveryError(RuntimeError):
     """Raised when an upstream email provider fails to send a required message.
 
     Its message is safe to show to end users (no secrets, no recipient details).
+
+    ``permanent`` is True when retrying cannot help: the provider rejected the request
+    itself (bad key, unverified sender/domain, testing-mode recipient restriction,
+    invalid recipient) or delivery is not configured. It is False for transient
+    failures (network, timeouts, provider rate limits, provider 5xx).
     """
+
+    def __init__(self, message: str, *, permanent: bool = False) -> None:
+        super().__init__(message)
+        self.permanent = permanent
 
 
 EMAIL_SEND_FAILED_MESSAGE = "We couldn't send your verification email. Please try again in a few minutes."
 EMAIL_NOT_CONFIGURED_MESSAGE = (
     "Email sign-in is unavailable because email delivery is not configured on the server."
 )
+EMAIL_UNAVAILABLE_MESSAGE = (
+    "Email sign-in is unavailable right now. Please continue with Google, or try again later."
+)
+
+
+def build_account_notice_email(*, kind: str) -> EmailContent:
+    """Sent INSTEAD of a code when an OTP request needs no code, so that every OTP request
+    for an address results in exactly one delivery attempt to that address. Whether the
+    request succeeds or fails then depends only on the address, never on whether an
+    account exists (anti-enumeration)."""
+    if kind == "register_existing":
+        subject = "You already have a TaskPilot account"
+        body = [
+            "Someone asked to create a TaskPilot account with this email address, but an account already exists.",
+            "If this was you, just sign in to TaskPilot with this email address or with Google. No new account was created.",
+        ]
+    else:  # "login_unknown"
+        subject = "TaskPilot sign-in request"
+        body = [
+            "Someone asked to sign in to TaskPilot with this email address, but there is no active TaskPilot account for it.",
+            "If this was you, you can create an account on the TaskPilot sign-in page.",
+        ]
+    ignore = "If you did not make this request, you can safely ignore this email."
+    text = "Hello,\n\n" + "\n\n".join(body) + f"\n\n{ignore}"
+    html = "<p>Hello,</p>" + "".join(f"<p>{html_lib.escape(line)}</p>" for line in body) + f"<p>{ignore}</p>"
+    return EmailContent(subject=subject, text=text, html=html)
 
 # Operator hints for common Resend rejections (server log only, never sent to users).
 _RESEND_HINTS = {
@@ -114,6 +150,9 @@ class EmailProvider(Protocol):
         ...
 
     def send_welcome_email(self, *, to_email: str, full_name: str) -> None:
+        ...
+
+    def send_account_notice_email(self, *, to_email: str, kind: str) -> None:
         ...
 
 
@@ -158,6 +197,21 @@ class MockEmailProvider:
             )
         )
         logger.info("[MOCK EMAIL] queued welcome message")
+
+    def send_account_notice_email(self, *, to_email: str, kind: str) -> None:
+        self.sent_messages.append(
+            SentEmailRecord(
+                to_email=to_email,
+                subject=build_account_notice_email(kind=kind).subject,
+                kind="notice",
+                otp_code=None,
+            )
+        )
+        logger.info("[MOCK EMAIL] queued account notice")
+
+
+# Resend statuses that retrying cannot fix (the request itself was rejected).
+_RESEND_PERMANENT_STATUSES = frozenset({400, 401, 403, 404, 405, 422})
 
 
 class ResendEmailProvider:
@@ -207,6 +261,8 @@ class ResendEmailProvider:
                 f" {error_type}" if error_type else "",
                 _RESEND_HINTS.get(resp.status_code, ""),
             )
+            if resp.status_code in _RESEND_PERMANENT_STATUSES:
+                raise EmailDeliveryError(EMAIL_UNAVAILABLE_MESSAGE, permanent=True)
             raise EmailDeliveryError(EMAIL_SEND_FAILED_MESSAGE)
 
     def send_otp_email(
@@ -224,6 +280,120 @@ class ResendEmailProvider:
     def send_welcome_email(self, *, to_email: str, full_name: str) -> None:
         content = build_welcome_email(full_name=full_name)
         self._post_email(to_email=to_email, subject=content.subject, html=content.html, text=content.text)
+
+    def send_account_notice_email(self, *, to_email: str, kind: str) -> None:
+        content = build_account_notice_email(kind=kind)
+        self._post_email(to_email=to_email, subject=content.subject, html=content.html, text=content.text)
+
+
+# Operator hints for common Brevo rejections (server log only, never sent to users).
+_BREVO_HINTS = {
+    400: (
+        " Hint: check that BREVO_SENDER_EMAIL is a sender verified in Brevo"
+        " (Senders, Domains & Dedicated IPs)."
+    ),
+    401: (
+        " Hint: BREVO_API_KEY is missing, invalid or deleted, or Brevo's 'Authorised IPs'"
+        " protection is rejecting this server's address."
+    ),
+    402: " Hint: the Brevo account has no sending credits left (free plan daily limit).",
+    403: " Hint: Brevo refused the request; the account may not be activated or may be suspended.",
+    429: " Hint: Brevo rate limit reached.",
+}
+# Brevo statuses that retrying cannot fix (the request or the account was rejected).
+_BREVO_PERMANENT_STATUSES = frozenset({400, 401, 402, 403, 404, 405, 422})
+_BREVO_ERROR_CODE = re.compile(r"[A-Za-z0-9_.\-]{1,60}")
+
+
+class BrevoEmailProvider:
+    """Sends TaskPilot emails through Brevo's transactional email API over HTTPS (port 443).
+
+    Logs only the HTTP status and Brevo's short error code - never the API key, the
+    recipient, the sender, the code or Brevo's error message (which can quote addresses).
+    Redirects are not followed, so the api-key header is only ever sent to api.brevo.com.
+    """
+
+    BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        sender_email: str,
+        sender_name: str = "TaskPilot",
+        timeout_seconds: float = 10.0,
+    ) -> None:
+        self._api_key = api_key
+        self._sender_email = sender_email
+        self._sender_name = sender_name
+        self._timeout = timeout_seconds
+
+    def __repr__(self) -> str:  # never expose the API key via repr()
+        return "BrevoEmailProvider()"
+
+    @staticmethod
+    def _error_code(resp: requests.Response) -> str:
+        try:
+            body = resp.json()
+        except ValueError:
+            return ""
+        code = str(body.get("code") or "") if isinstance(body, dict) else ""
+        return code if _BREVO_ERROR_CODE.fullmatch(code) else ""
+
+    def _post_email(self, *, to_email: str, content: "EmailContent") -> None:
+        try:
+            resp = requests.post(
+                self.BREVO_API_URL,
+                headers={
+                    "api-key": self._api_key,
+                    "accept": "application/json",
+                    "content-type": "application/json",
+                },
+                json={
+                    "sender": {"name": self._sender_name, "email": self._sender_email},
+                    "to": [{"email": to_email}],
+                    "subject": content.subject,
+                    "htmlContent": content.html,
+                    "textContent": content.text,
+                },
+                timeout=self._timeout,
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            logger.error("Brevo could not be reached (%s). The email was NOT sent.", type(exc).__name__)
+            raise EmailDeliveryError(EMAIL_SEND_FAILED_MESSAGE) from None
+
+        status = resp.status_code
+        if 200 <= status < 300:
+            return
+        error_code = self._error_code(resp) if status >= 400 else ""
+        logger.error(
+            "Brevo rejected the email (HTTP %s%s). The email was NOT sent.%s",
+            status,
+            f" {error_code}" if error_code else "",
+            _BREVO_HINTS.get(status, ""),
+        )
+        if status in _BREVO_PERMANENT_STATUSES:
+            raise EmailDeliveryError(EMAIL_UNAVAILABLE_MESSAGE, permanent=True)
+        raise EmailDeliveryError(EMAIL_SEND_FAILED_MESSAGE)
+
+    def send_otp_email(
+        self,
+        *,
+        to_email: str,
+        full_name: str,
+        otp_code: str,
+        purpose: str,
+        ttl_minutes: int,
+    ) -> None:
+        content = build_otp_email(full_name=full_name, otp_code=otp_code, purpose=purpose, ttl_minutes=ttl_minutes)
+        self._post_email(to_email=to_email, content=content)
+
+    def send_welcome_email(self, *, to_email: str, full_name: str) -> None:
+        self._post_email(to_email=to_email, content=build_welcome_email(full_name=full_name))
+
+    def send_account_notice_email(self, *, to_email: str, kind: str) -> None:
+        self._post_email(to_email=to_email, content=build_account_notice_email(kind=kind))
 
 
 class GmailSMTPEmailProvider:
@@ -286,7 +456,7 @@ class GmailSMTPEmailProvider:
                 logging_in = False
                 refused = smtp.send_message(msg)
         except smtplib.SMTPAuthenticationError as exc:
-            self._fail(
+            self._fail_permanent(
                 "Gmail rejected the SMTP login (SMTP %s). Hint: GMAIL_APP_PASSWORD must be a 16-character"
                 " Google App Password for GMAIL_SMTP_USER (2-Step Verification must be on); a normal Gmail"
                 " password does not work, and a deleted App Password stops working.",
@@ -294,9 +464,9 @@ class GmailSMTPEmailProvider:
             )
         except smtplib.SMTPRecipientsRefused as exc:
             codes = sorted({code for code, _ in exc.recipients.values()})
-            self._fail("Gmail refused the recipient address (SMTP %s).", codes)
+            (self._fail_permanent if codes and min(codes) >= 500 else self._fail)("Gmail refused the recipient address (SMTP %s).", codes)
         except smtplib.SMTPSenderRefused as exc:
-            self._fail("Gmail refused the sender address (SMTP %s). Check GMAIL_SMTP_USER.", exc.smtp_code)
+            self._fail_permanent("Gmail refused the sender address (SMTP %s). Check GMAIL_SMTP_USER.", exc.smtp_code)
         except smtplib.SMTPDataError as exc:
             self._fail(
                 "Gmail refused the message (SMTP %s). Hint: Gmail may have hit its daily sending limit"
@@ -304,12 +474,12 @@ class GmailSMTPEmailProvider:
                 exc.smtp_code,
             )
         except smtplib.SMTPNotSupportedError as exc:
-            self._fail("The SMTP server does not support STARTTLS; refusing to send credentials.")
+            self._fail_permanent("The SMTP server does not support STARTTLS; refusing to send credentials.")
         except smtplib.SMTPResponseException as exc:
             self._fail("Gmail SMTP returned an error (SMTP %s).", exc.smtp_code)
         except smtplib.SMTPServerDisconnected as exc:
             if logging_in:
-                self._fail(
+                self._fail_permanent(
                     "Gmail closed the connection during SMTP login - this almost always means the"
                     " credentials were rejected. Hint: check GMAIL_SMTP_USER and GMAIL_APP_PASSWORD"
                     " (a 16-character App Password created for that same Google account)."
@@ -330,7 +500,7 @@ class GmailSMTPEmailProvider:
             )
         if refused:
             codes = sorted({code for code, _ in refused.values()})
-            self._fail("Gmail refused the recipient address (SMTP %s).", codes)
+            (self._fail_permanent if codes and min(codes) >= 500 else self._fail)("Gmail refused the recipient address (SMTP %s).", codes)
 
     @staticmethod
     def _fail(message: str, *args: object) -> None:
@@ -338,6 +508,12 @@ class GmailSMTPEmailProvider:
         # "from None" drops the raw SMTP exception (which can quote addresses) from
         # any traceback; the safe summary above is all that is recorded.
         raise EmailDeliveryError(EMAIL_SEND_FAILED_MESSAGE) from None
+
+    @staticmethod
+    def _fail_permanent(message: str, *args: object) -> None:
+        """Like _fail, for errors that retrying cannot fix (credentials, sender, recipient)."""
+        logger.error(message + " The email was NOT sent.", *args)
+        raise EmailDeliveryError(EMAIL_UNAVAILABLE_MESSAGE, permanent=True) from None
 
     def send_otp_email(
         self,
@@ -354,6 +530,9 @@ class GmailSMTPEmailProvider:
     def send_welcome_email(self, *, to_email: str, full_name: str) -> None:
         self._send(to_email=to_email, content=build_welcome_email(full_name=full_name))
 
+    def send_account_notice_email(self, *, to_email: str, kind: str) -> None:
+        self._send(to_email=to_email, content=build_account_notice_email(kind=kind))
+
 
 class UnconfiguredEmailProvider:
     """Used when real email delivery is not configured.
@@ -367,12 +546,15 @@ class UnconfiguredEmailProvider:
 
     def _refuse(self) -> None:
         logger.error("Email delivery is not configured: %s The email was NOT sent.", self.reason)
-        raise EmailDeliveryError(EMAIL_NOT_CONFIGURED_MESSAGE)
+        raise EmailDeliveryError(EMAIL_NOT_CONFIGURED_MESSAGE, permanent=True)
 
     def send_otp_email(self, *, to_email: str, full_name: str, otp_code: str, purpose: str, ttl_minutes: int) -> None:
         self._refuse()
 
     def send_welcome_email(self, *, to_email: str, full_name: str) -> None:
+        self._refuse()
+
+    def send_account_notice_email(self, *, to_email: str, kind: str) -> None:
         self._refuse()
 
 
@@ -389,6 +571,12 @@ def build_email_provider(settings: AuthSettings) -> EmailProvider:
             app_password=str(settings.gmail_app_password),
             host=settings.gmail_smtp_host,
             port=settings.gmail_smtp_port,
+        )
+    if settings.email_mode == "brevo":
+        return BrevoEmailProvider(
+            api_key=str(settings.brevo_api_key).strip(),
+            sender_email=str(settings.brevo_sender_email).strip(),
+            sender_name=settings.brevo_sender_name.strip(),
         )
     return ResendEmailProvider(
         api_key=str(settings.resend_api_key),

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, Mail } from 'lucide-react';
 import { useAuth } from '../../context/authStore';
-import { AuthLayout, Field, Notice, PrimaryButton, TextButton } from './AuthUi';
+import { AuthLayout, Field, LiveStatus, Notice, PrimaryButton, ServerWarmupNotice, TextButton } from './AuthUi';
 import ConsentFields from './ConsentFields';
 import GoogleButton from './GoogleButton';
 import OtpCodeInput from './OtpCodeInput';
@@ -15,6 +15,14 @@ import {
 } from './authFormUtils';
 
 const DEFAULT_COOLDOWN_SECONDS = 60;
+const FAILED_SEND_COOLDOWN_SECONDS = 30;
+const EMAIL_UNAVAILABLE_COOLDOWN_SECONDS = 120;
+
+const EMAIL_UNAVAILABLE_WITH_GOOGLE =
+  'Email sign-in is unavailable right now. Please continue with Google above, or try again later.';
+const EMAIL_UNAVAILABLE_NO_GOOGLE = 'Email sign-in is unavailable right now. Please try again later.';
+const OUTCOME_UNKNOWN_MESSAGE =
+  "TaskPilot took too long to answer, so we can't confirm that a code was sent. If an email arrives, enter the code below. Otherwise, request a new code when the timer ends.";
 
 function useCountdown() {
   const [until, setUntil] = useState(0);
@@ -46,6 +54,7 @@ export default function AuthScreen() {
     requestLoginCode,
     startRegistration,
     verifyCode,
+    serverWaking,
   } = useAuth();
 
   const [mode, setMode] = useState('signin'); // 'signin' | 'register'
@@ -58,8 +67,13 @@ export default function AuthScreen() {
   const [otp, setOtp] = useState('');
   const [otpError, setOtpError] = useState(null);
   const [cooldown, startCooldown] = useCountdown();
+  // The server said email delivery cannot work right now (rejected sender, not configured...).
+  const [emailUnavailable, setEmailUnavailable] = useState(false);
+  // The send request timed out: the code may or may not have been sent.
+  const [outcomeUnknown, setOutcomeUnknown] = useState(false);
 
   const purpose = mode === 'register' ? 'register' : 'login';
+  const googleEnabled = Boolean(capabilities?.google_oauth_enabled);
   const versionsReady = Boolean(capabilities?.current_terms_version && capabilities?.current_privacy_version);
 
   const update = (patch) => {
@@ -81,11 +95,33 @@ export default function AuthScreen() {
     setInfo(null);
     setOtp('');
     setOtpError(null);
+    setOutcomeUnknown(false);
     clearNotice();
   };
 
-  const handleRateLimit = (err) => {
-    if (err?.status === 429) startCooldown(err.retryAfterSeconds || DEFAULT_COOLDOWN_SECONDS);
+  /** Starts the right cooldown for a failed send and returns the message to show. */
+  const handleSendError = (err) => {
+    if (err?.code === 'email_unavailable') {
+      setEmailUnavailable(true);
+      startCooldown(err.retryAfterSeconds || EMAIL_UNAVAILABLE_COOLDOWN_SECONDS);
+      return googleEnabled ? EMAIL_UNAVAILABLE_WITH_GOOGLE : EMAIL_UNAVAILABLE_NO_GOOGLE;
+    }
+    if (err?.status === 429) {
+      startCooldown(err.retryAfterSeconds || DEFAULT_COOLDOWN_SECONDS);
+    } else if (err?.status === 503) {
+      startCooldown(err.retryAfterSeconds || FAILED_SEND_COOLDOWN_SECONDS);
+    }
+    return err?.message || 'Unable to send a verification code.';
+  };
+
+  /** The request may have reached the server (proxy timeout during a cold start): let the user enter a code. */
+  const enterVerifyStepUnconfirmed = () => {
+    setInfo(null);
+    setOutcomeUnknown(true);
+    setStep('verify');
+    setOtp('');
+    setOtpError(null);
+    startCooldown(DEFAULT_COOLDOWN_SECONDS);
   };
 
   const sendCode = async () => {
@@ -124,14 +160,19 @@ export default function AuthScreen() {
     setFormError(null);
     try {
       const resp = await sendCode();
-      setInfo(resp?.message || 'A verification code has been sent to your email.');
+      setInfo(resp?.message || 'If the address can receive email, a verification code is on its way.');
+      setOutcomeUnknown(false);
+      setEmailUnavailable(false);
       setStep('verify');
       setOtp('');
       setOtpError(null);
       startCooldown(DEFAULT_COOLDOWN_SECONDS);
     } catch (err) {
-      handleRateLimit(err);
-      setFormError(err?.message || 'Unable to send a verification code.');
+      if (err?.outcomeUnknown) {
+        enterVerifyStepUnconfirmed();
+      } else {
+        setFormError(handleSendError(err));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -162,12 +203,20 @@ export default function AuthScreen() {
     setOtpError(null);
     try {
       const resp = await sendCode();
-      setInfo(resp?.message || 'A new verification code has been sent.');
+      setInfo(resp?.message || 'If the address can receive email, a new code is on its way.');
+      setOutcomeUnknown(false);
+      setEmailUnavailable(false);
       setOtp('');
       startCooldown(DEFAULT_COOLDOWN_SECONDS);
     } catch (err) {
-      handleRateLimit(err);
-      setOtpError(err?.message || 'Unable to resend the code.');
+      if (err?.outcomeUnknown) {
+        setOutcomeUnknown(true);
+        setInfo(null);
+        startCooldown(DEFAULT_COOLDOWN_SECONDS);
+      } else {
+        // A failed resend never invalidates the code that was already sent: say so.
+        setOtpError(`${handleSendError(err)} Any code you already received still works until it expires.`);
+      }
     } finally {
       setSubmitting(false);
     }
@@ -185,6 +234,7 @@ export default function AuthScreen() {
               setOtp('');
               setOtpError(null);
               setInfo(null);
+              setOutcomeUnknown(false);
             }}
             className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#5A5B63] hover:text-[#191A1D] cursor-pointer"
           >
@@ -197,12 +247,15 @@ export default function AuthScreen() {
             </span>
             <h2 className="text-xl font-bold font-display tracking-tight">Check your email</h2>
             <p className="text-sm text-[#5A5B63]">
-              Enter the 6-digit code sent to <span className="font-semibold text-[#191A1D] break-all">{form.email.trim()}</span>.
-              It expires in 10 minutes.
+              Enter the 6-digit code from the email sent to{' '}
+              <span className="font-semibold text-[#191A1D] break-all">{form.email.trim()}</span>. Codes expire after 10
+              minutes.
             </p>
           </div>
 
           {info && <Notice type="info">{info}</Notice>}
+          {outcomeUnknown && <Notice type="info">{OUTCOME_UNKNOWN_MESSAGE}</Notice>}
+          {submitting && serverWaking && <ServerWarmupNotice />}
 
           <form
             noValidate
@@ -240,9 +293,12 @@ export default function AuthScreen() {
           </div>
           {mode === 'register' && (
             <p className="text-[11px] text-[#85858D]">
-              Already have an account with this email? No new code is sent for existing accounts.{' '}
+              Already have an account with this email? Then we sent a reminder instead of a code.{' '}
               <TextButton onClick={() => switchMode('signin')}>Sign in instead</TextButton>
             </p>
+          )}
+          {emailUnavailable && googleEnabled && (
+            <GoogleButton enabled label={mode === 'register' ? 'Sign up with Google' : 'Continue with Google'} />
           )}
         </div>
       </AuthLayout>
@@ -250,8 +306,6 @@ export default function AuthScreen() {
   }
 
   // ── Details step ─────────────────────────────────────────────────────
-  const googleEnabled = Boolean(capabilities?.google_oauth_enabled);
-
   return (
     <AuthLayout>
       <div className="space-y-6">
@@ -310,32 +364,38 @@ export default function AuthScreen() {
         <form noValidate onSubmit={handleDetailsSubmit} className="space-y-4">
           {mode === 'register' && (
             <Field id="auth-full-name" label="Full name" error={fieldErrors.fullName}>
-              <input
-                id="auth-full-name"
-                type="text"
-                autoComplete="name"
-                maxLength={120}
-                value={form.fullName}
-                onChange={(e) => update({ fullName: e.target.value })}
-                aria-invalid={Boolean(fieldErrors.fullName) || undefined}
-                className={inputClass(fieldErrors.fullName)}
-                placeholder="Your full name"
-              />
+              <div className="relative">
+                <input
+                  id="auth-full-name"
+                  type="text"
+                  autoComplete="name"
+                  maxLength={120}
+                  value={form.fullName}
+                  onChange={(e) => update({ fullName: e.target.value })}
+                  aria-invalid={Boolean(fieldErrors.fullName) || undefined}
+                  className={`${inputClass(fieldErrors.fullName)} pr-10`}
+                  placeholder="Your full name"
+                />
+                <LiveStatus value={form.fullName} validate={validateFullName} label="Full name" />
+              </div>
             </Field>
           )}
 
           <Field id="auth-email" label="Email address" error={fieldErrors.email}>
-            <input
-              id="auth-email"
-              type="email"
-              autoComplete="email"
-              maxLength={254}
-              value={form.email}
-              onChange={(e) => update({ email: e.target.value })}
-              aria-invalid={Boolean(fieldErrors.email) || undefined}
-              className={inputClass(fieldErrors.email)}
-              placeholder="you@example.com"
-            />
+            <div className="relative">
+              <input
+                id="auth-email"
+                type="email"
+                autoComplete="email"
+                maxLength={254}
+                value={form.email}
+                onChange={(e) => update({ email: e.target.value })}
+                aria-invalid={Boolean(fieldErrors.email) || undefined}
+                className={`${inputClass(fieldErrors.email)} pr-10`}
+                placeholder="you@example.com"
+              />
+              <LiveStatus value={form.email} validate={validateEmail} label="Email address" />
+            </div>
           </Field>
 
           {mode === 'register' && (
@@ -347,17 +407,20 @@ export default function AuthScreen() {
                 error={fieldErrors.phoneNumber}
                 hint="Stored with your account profile. Never required."
               >
-                <input
-                  id="auth-phone"
-                  type="tel"
-                  autoComplete="tel"
-                  maxLength={32}
-                  value={form.phoneNumber}
-                  onChange={(e) => update({ phoneNumber: e.target.value })}
-                  aria-invalid={Boolean(fieldErrors.phoneNumber) || undefined}
-                  className={inputClass(fieldErrors.phoneNumber)}
-                  placeholder="+91 98765 43210"
-                />
+                <div className="relative">
+                  <input
+                    id="auth-phone"
+                    type="tel"
+                    autoComplete="tel"
+                    maxLength={32}
+                    value={form.phoneNumber}
+                    onChange={(e) => update({ phoneNumber: e.target.value })}
+                    aria-invalid={Boolean(fieldErrors.phoneNumber) || undefined}
+                    className={`${inputClass(fieldErrors.phoneNumber)} pr-10`}
+                    placeholder="+91 98765 43210"
+                  />
+                  <LiveStatus value={form.phoneNumber} validate={validatePhone} label="Phone number" />
+                </div>
               </Field>
 
               <ConsentFields
@@ -380,6 +443,7 @@ export default function AuthScreen() {
           )}
 
           {formError && <Notice type="error">{formError}</Notice>}
+          {submitting && serverWaking && <ServerWarmupNotice />}
 
           <PrimaryButton
             type="submit"

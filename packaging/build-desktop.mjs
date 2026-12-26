@@ -1,12 +1,22 @@
 #!/usr/bin/env node
 /**
- * Builds the TaskPilot Windows installer (Phase 4 Step 6).
+ * Builds the TaskPilot desktop installer for the operating system it runs on (Phase 4 Step 6;
+ * cross-platform in Phase 4 desktop reliability). The Python backend is built with PyInstaller,
+ * which cannot cross-compile, so each installer is built on its own operating system:
+ *   Windows  NSIS installer (.exe)
+ *   macOS    .dmg (unsigned unless a Developer ID is available; see packaging/README.md)
+ *   Linux    .AppImage and .deb
  *
  *   node packaging/build-desktop.mjs                       production installer
  *   node packaging/build-desktop.mjs --profile test --test-api-origin http://127.0.0.1:18443
  *                                                          test installer (fake API on this computer)
  *   --skip-frontend / --skip-backend                       reuse the previous build output
- *   --out <folder>                                         build folder (default %LOCALAPPDATA%\TaskPilot-build)
+ *   --out <folder>                                         build folder (default: %LOCALAPPDATA%\TaskPilot-build on
+ *                                                          Windows, ~/Library/Caches/TaskPilot-build on macOS,
+ *                                                          ~/.cache/TaskPilot-build on Linux)
+ *   --github <owner/repo>                                  also write GitHub Releases update metadata
+ *                                                          (latest*.yml); nothing is uploaded
+ *   --maintainer "Name <email>"                           Linux package maintainer (required by .deb)
  *
  * Steps:
  *   1. frontend: `vite build` -> frontend/dist
@@ -37,7 +47,7 @@ const requireFromFrontend = createRequire(path.join(FRONTEND, 'package.json'));
 const PYINSTALLER_VERSION = '6.22.3';
 
 function parseArgs(argv) {
-  const opts = { profile: 'production', testApiOrigin: null, skipFrontend: false, skipBackend: false, out: null };
+  const opts = { profile: 'production', testApiOrigin: null, skipFrontend: false, skipBackend: false, out: null, github: null, maintainer: null };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--profile') opts.profile = argv[++i];
@@ -45,17 +55,34 @@ function parseArgs(argv) {
     else if (a === '--skip-frontend') opts.skipFrontend = true;
     else if (a === '--skip-backend') opts.skipBackend = true;
     else if (a === '--out') opts.out = argv[++i];
+    else if (a === '--github') opts.github = argv[++i];
+    else if (a === '--maintainer') opts.maintainer = argv[++i];
     else throw new Error(`Unknown option: ${a}`);
   }
+  if (!['win32', 'darwin', 'linux'].includes(process.platform)) throw new Error(`Cannot build TaskPilot on ${process.platform}.`);
   if (!['production', 'test'].includes(opts.profile)) throw new Error('--profile must be production or test.');
   if (opts.profile === 'production' && opts.testApiOrigin) throw new Error('--test-api-origin is only for --profile test.');
   if (opts.profile === 'test' && !/^http:\/\/127\.0\.0\.1:\d{2,5}$/.test(opts.testApiOrigin || '')) {
     throw new Error('--profile test needs --test-api-origin http://127.0.0.1:<port>.');
   }
-  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
-  opts.out = path.resolve(opts.out || path.join(localAppData, 'TaskPilot-build'));
+  if (opts.maintainer !== null && !/^[^<>]{1,80} <[^<>@\s]+@[^<>@\s]+>$/.test(opts.maintainer)) {
+    throw new Error('--maintainer must look like "Name <email>".');
+  }
+  opts.out = path.resolve(opts.out || defaultOutDir());
   return opts;
 }
+
+const PLATFORM = process.platform;
+const IS_WINDOWS = PLATFORM === 'win32';
+const BACKEND_EXE = IS_WINDOWS ? 'taskpilot-backend.exe' : 'taskpilot-backend';
+
+function defaultOutDir() {
+  if (IS_WINDOWS) return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'TaskPilot-build');
+  if (PLATFORM === 'darwin') return path.join(os.homedir(), 'Library', 'Caches', 'TaskPilot-build');
+  return path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'TaskPilot-build');
+}
+
+const venvPython = (venv) => (IS_WINDOWS ? path.join(venv, 'Scripts', 'python.exe') : path.join(venv, 'bin', 'python'));
 
 function run(cmd, args, { cwd, env } = {}) {
   console.log(`[build] ${path.basename(cmd)} ${args.join(' ')}`);
@@ -70,11 +97,14 @@ function basePython() {
   if (fs.existsSync(cfg)) {
     const home = /^home\s*=\s*(.+)$/m.exec(fs.readFileSync(cfg, 'utf8'));
     if (home) {
-      const exe = path.join(home[1].trim(), 'python.exe');
-      if (fs.existsSync(exe)) return exe;
+      const names = IS_WINDOWS ? ['python.exe'] : ['python3', 'python'];
+      for (const name of names) {
+        const exe = path.join(home[1].trim(), name);
+        if (fs.existsSync(exe)) return exe;
+      }
     }
   }
-  throw new Error('Cannot find the base Python interpreter (backend/venv/pyvenv.cfg).');
+  throw new Error('Cannot find the base Python interpreter (backend/venv/pyvenv.cfg). Create backend/venv with Python 3 first.');
 }
 
 function buildFrontend() {
@@ -84,7 +114,7 @@ function buildFrontend() {
 
 function buildBackend(out) {
   const venv = path.join(out, 'pyvenv');
-  const py = path.join(venv, 'Scripts', 'python.exe');
+  const py = venvPython(venv);
   if (!fs.existsSync(py)) run(basePython(), ['-I', '-m', 'venv', venv]);
   // Clean build environment: no user site, no PYTHON* variables, no .env.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^PYTHON/i.test(k)));
@@ -152,17 +182,23 @@ async function main() {
   if (!opts.skipFrontend) buildFrontend();
   if (!opts.skipBackend) buildBackend(opts.out);
   const backendDist = path.join(opts.out, 'backend-dist', 'taskpilot-backend');
-  if (!fs.existsSync(path.join(backendDist, 'taskpilot-backend.exe'))) throw new Error('The backend build is missing.');
+  if (!fs.existsSync(path.join(backendDist, BACKEND_EXE))) throw new Error(`The backend build is missing (${BACKEND_EXE}).`);
 
   const stageDir = stageApp(opts, version);
   const outputDir = path.join(opts.out, `release-${opts.profile}`);
   fs.rmSync(outputDir, { recursive: true, force: true });
   const { createBuilderConfig } = await import(pathToFileURL(path.join(PACKAGING_DIR, 'electron-builder.config.cjs')).href);
   const builder = requireFromFrontend('electron-builder');
-  const config = createBuilderConfig({ stageDir, outputDir, backendDist, electronVersion, buildProfile: opts.profile, version });
-  const artifacts = await builder.build({ targets: builder.Platform.WINDOWS.createTarget(), config, projectDir: stageDir });
-  for (const file of artifacts.filter((f) => f.endsWith('.exe'))) {
-    console.log(`[build] installer: ${file} (${(fs.statSync(file).size / 1024 / 1024).toFixed(1)} MiB)`);
+  const config = createBuilderConfig({
+    stageDir, outputDir, backendDist, electronVersion, buildProfile: opts.profile, version,
+    platform: PLATFORM, arch: process.arch, github: opts.github,
+  });
+  if (PLATFORM === 'linux') config.linux.maintainer = opts.maintainer || 'TaskPilot <packaging@taskpilot.invalid>';
+  const target = { win32: builder.Platform.WINDOWS, darwin: builder.Platform.MAC, linux: builder.Platform.LINUX }[PLATFORM];
+  // publish: 'never' — a build never uploads anything, even in CI or with --github.
+  const artifacts = await builder.build({ targets: target.createTarget(), config, projectDir: stageDir, publish: 'never' });
+  for (const file of artifacts.filter((f) => /\.(exe|dmg|zip|AppImage|deb|ya?ml)$/i.test(f))) {
+    console.log(`[build] artifact: ${file} (${(fs.statSync(file).size / 1024 / 1024).toFixed(1)} MiB)`);
   }
 }
 

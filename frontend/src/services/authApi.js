@@ -23,14 +23,63 @@ export const PHONE_RE = /^[+\d\s().-]{6,32}$/;
 export const OTP_RE = /^\d{6}$/;
 
 export class AuthApiError extends Error {
-  constructor(message, { status = 0, retryAfterSeconds = null, isNetworkError = false } = {}) {
+  constructor(message, { status = 0, retryAfterSeconds = null, isNetworkError = false, isTimeout = false, code = null } = {}) {
     super(message);
     this.name = 'AuthApiError';
     this.status = status;
     this.retryAfterSeconds = retryAfterSeconds;
     this.isNetworkError = isNetworkError;
+    this.isTimeout = isTimeout;
+    /** Machine-readable reason from X-TaskPilot-Auth-Error ('email_unavailable' | 'email_send_failed'). */
+    this.code = code;
+  }
+
+  /** True when the request may have reached the server but no answer came back (cold start, proxy timeout). */
+  get outcomeUnknown() {
+    return this.isTimeout || this.status === 502 || this.status === 504;
   }
 }
+
+// ── Timeouts, retries and the server warm-up signal ────────────────────
+// The hosted API sleeps when idle and needs up to about a minute to wake. The web host's
+// proxy gives up after 120 s, so one attempt may take up to 90 s. Read-only (GET) requests
+// are retried on network errors, timeouts and 502/503/504 until RETRY_BUDGET_MS is used
+// up; state-changing requests (sending a code, verifying, signing out) are never retried
+// automatically, so nothing is ever sent twice.
+export const AUTH_TIMEOUT_MS = 90_000;
+const DEFAULT_RETRY_POLICY = Object.freeze({ budgetMs: 100_000, delaysMs: [2_000, 4_000, 8_000, 10_000] });
+let retryPolicy = DEFAULT_RETRY_POLICY;
+
+/** Test hook: override (or with no argument restore) the read-request retry policy. */
+export function configureAuthRetries(policy) {
+  retryPolicy = policy ? { ...DEFAULT_RETRY_POLICY, ...policy } : DEFAULT_RETRY_POLICY;
+}
+const RETRYABLE_STATUSES = new Set([502, 503, 504]);
+/** After this long without an answer the UI says the server is starting. */
+export const WARMUP_HINT_MS = 4_000;
+
+const warmupListeners = new Set();
+let slowRequests = 0;
+
+/** Subscribes to "the server is slow to answer (probably waking up)". Returns an unsubscribe function. */
+export function onServerWarmup(listener) {
+  warmupListeners.add(listener);
+  return () => {
+    warmupListeners.delete(listener);
+  };
+}
+
+function changeSlow(delta) {
+  const before = slowRequests > 0;
+  slowRequests = Math.max(0, slowRequests + delta);
+  const after = slowRequests > 0;
+  if (before !== after) warmupListeners.forEach((fn) => fn(after));
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const NETWORK_MESSAGE = "No connection to the TaskPilot server. Check your internet connection and try again.";
+const TIMEOUT_MESSAGE = 'TaskPilot is taking too long to respond. The server may still be starting; please try again.';
 
 // ── In-memory CSRF token (never persisted) ─────────────────────────────
 let csrfToken = null;
@@ -75,35 +124,59 @@ function extractErrorMessage(payload, status) {
     if (msg) return msg;
   }
   if (status === 429) return 'Too many attempts. Please wait a moment and try again.';
+  if (status === 502 || status === 504) {
+    return 'TaskPilot did not respond in time. The server may still be starting; please try again.';
+  }
   if (status >= 500) return 'The TaskPilot service is temporarily unavailable. Please try again.';
   return 'Something went wrong. Please try again.';
 }
 
-async function request(path, { method = 'GET', body, csrf = false } = {}) {
+async function attempt(path, { method, body, csrf, timeoutMs }) {
   const headers = { Accept: 'application/json' };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (csrf && csrfToken) headers['X-CSRF-Token'] = csrfToken;
 
-  let response;
-  try {
-    response = await fetch(`${AUTH_PREFIX}${path}`, {
-      method,
-      headers,
-      credentials: 'include',
-      cache: 'no-store',
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-  } catch {
-    throw new AuthApiError('Cannot reach the TaskPilot authentication service. Check that the backend is running.', {
-      isNetworkError: true,
-    });
-  }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  const timeoutTimer = controller
+    ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs)
+    : null;
+  let markedSlow = false;
+  const slowTimer = setTimeout(() => {
+    markedSlow = true;
+    changeSlow(+1);
+  }, WARMUP_HINT_MS);
 
+  let response;
   let payload = null;
   try {
-    payload = await response.json();
-  } catch {
-    payload = null;
+    try {
+      response = await fetch(`${AUTH_PREFIX}${path}`, {
+        method,
+        headers,
+        credentials: 'include',
+        cache: 'no-store',
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: controller?.signal,
+      });
+    } catch {
+      throw new AuthApiError(timedOut ? TIMEOUT_MESSAGE : NETWORK_MESSAGE, {
+        isNetworkError: !timedOut,
+        isTimeout: timedOut,
+      });
+    }
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+    clearTimeout(slowTimer);
+    if (markedSlow) changeSlow(-1);
   }
 
   if (!response.ok) {
@@ -111,9 +184,37 @@ async function request(path, { method = 'GET', body, csrf = false } = {}) {
     throw new AuthApiError(extractErrorMessage(payload, response.status), {
       status: response.status,
       retryAfterSeconds: Number.isFinite(retryHeader) && retryHeader > 0 ? retryHeader : null,
+      code: response.headers.get('X-TaskPilot-Auth-Error') || null,
     });
   }
   return payload;
+}
+
+function isRetryable(err) {
+  if (!(err instanceof AuthApiError)) return false;
+  if (err.isNetworkError || err.isTimeout) return true;
+  // A 503 that carries an application reason (e.g. email delivery) is an answer, not a cold start.
+  return RETRYABLE_STATUSES.has(err.status) && !err.code;
+}
+
+async function request(path, { method = 'GET', body, csrf = false, timeoutMs = AUTH_TIMEOUT_MS } = {}) {
+  const canRetry = method === 'GET';
+  const started = Date.now();
+  for (let i = 0; ; i += 1) {
+    try {
+      return await attempt(path, { method, body, csrf, timeoutMs });
+    } catch (err) {
+      const { budgetMs, delaysMs } = retryPolicy;
+      const delay = delaysMs[Math.min(i, delaysMs.length - 1)];
+      if (!canRetry || !isRetryable(err) || Date.now() - started + delay >= budgetMs) throw err;
+      changeSlow(+1); // retrying: the server is most likely still waking up
+      try {
+        await sleep(delay);
+      } finally {
+        changeSlow(-1);
+      }
+    }
+  }
 }
 
 function cleanPhone(phone) {

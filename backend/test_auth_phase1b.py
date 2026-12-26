@@ -45,6 +45,7 @@ from auth.dependencies import resolve_client_ip, set_auth_service_for_testing  #
 from auth.email_service import (  # noqa: E402
     EMAIL_NOT_CONFIGURED_MESSAGE,
     EMAIL_SEND_FAILED_MESSAGE,
+    EMAIL_UNAVAILABLE_MESSAGE,
     EmailDeliveryError,
     MockEmailProvider,
     ResendEmailProvider,
@@ -392,7 +393,9 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
         # Request OTP for unknown email vs existing email -> identical 200 payload
         r_unknown = self.client.post("/api/auth/otp/request", json={"email": "nobody@example.com"})
         self.assertEqual(r_unknown.status_code, 200)
-        self.assertEqual(len(self.email.sent_messages), 0)
+        # One delivery attempt to the address either way: a notice, never a code.
+        self.assertEqual([m.kind for m in self.email.sent_messages], ["notice"])
+        self.assertIsNone(self.email.sent_messages[0].otp_code)
 
         # Cooldown applies even to unknown email (zero enumeration oracle)
         r_cooldown = self.client.post("/api/auth/otp/request", json={"email": "nobody@example.com"})
@@ -518,7 +521,11 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
             def __init__(self, claims: Dict[str, Any]) -> None:
                 self._claims = claims
 
-            def verify_oauth2_token(self, token: str, req: Any, audience: str) -> Dict[str, Any]:
+            def verify_oauth2_token(
+                self, token: str, req: Any, audience: str, clock_skew_in_seconds: int = 0
+            ) -> Dict[str, Any]:
+                # Small, bounded tolerance only (signature/audience/expiry still checked).
+                assert clock_skew_in_seconds == 10, clock_skew_in_seconds
                 return self._claims
 
         with self.assertRaises(GoogleOAuthError):
@@ -870,12 +877,16 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
                 ),
                 "HTTP 403 validation_error",
                 "only delivers to the email address of your Resend account",
+                EMAIL_UNAVAILABLE_MESSAGE,
             ),
-            ("bad key", _FakeResendResponse(401, {"name": "restricted_api_key"}), "HTTP 401", "RESEND_API_KEY"),
-            ("server error", _FakeResendResponse(500, ValueError("not json")), "HTTP 500", "NOT sent"),
-            ("network", requests.ConnectionError("dns failure"), "could not be reached", "ConnectionError"),
+            ("bad key", _FakeResendResponse(401, {"name": "restricted_api_key"}), "HTTP 401", "RESEND_API_KEY",
+             EMAIL_UNAVAILABLE_MESSAGE),
+            ("server error", _FakeResendResponse(500, ValueError("not json")), "HTTP 500", "NOT sent",
+             EMAIL_SEND_FAILED_MESSAGE),
+            ("network", requests.ConnectionError("dns failure"), "could not be reached", "ConnectionError",
+             EMAIL_SEND_FAILED_MESSAGE),
         ]
-        for i, (label, outcome, expect_1, expect_2) in enumerate(cases):
+        for i, (label, outcome, expect_1, expect_2, expect_detail) in enumerate(cases):
             with self.subTest(label):
                 captured: Dict[str, Any] = {}
 
@@ -889,7 +900,7 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
                 with patch("auth.email_service.requests.post", side_effect=fake_post), _capture_terminal() as terminal:
                     r = self.client.post("/api/auth/register/start", json=self._register_payload(email))
                 self.assertEqual(r.status_code, 503)
-                self.assertEqual(r.json()["detail"], EMAIL_SEND_FAILED_MESSAGE)
+                self.assertEqual(r.json()["detail"], expect_detail)
                 output = terminal()
                 self.assertIn(expect_1, output)
                 self.assertIn(expect_2, output)
@@ -912,11 +923,19 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
         with patch("auth.email_service.requests.post", return_value=_FakeResendResponse(500, {})):
             r = self.client.post("/api/auth/otp/request", json={"email": "member@gmail.com"})
         self.assertEqual(r.status_code, 503)
-        # Unknown emails still get the identical generic answer (anti-enumeration unchanged)
-        with patch("auth.email_service.requests.post") as never_called:
+        # Anti-enumeration: an unknown email with the same failing provider gets the identical
+        # 503 (it receives a notice email attempt, so the outcome depends only on delivery).
+        with patch("auth.email_service.requests.post", return_value=_FakeResendResponse(500, {})) as post:
             r2 = self.client.post("/api/auth/otp/request", json={"email": "nobody@gmail.com"})
-        self.assertEqual(r2.status_code, 200)
-        never_called.assert_not_called()
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual((r2.status_code, r2.json()), (r.status_code, r.json()))
+        # ...and with a working provider both get the identical generic 200.
+        self.clock.advance(seconds=61)
+        with patch("auth.email_service.requests.post", return_value=_FakeResendResponse(200, {"id": "x"})):
+            ok_known = self.client.post("/api/auth/otp/request", json={"email": "member@gmail.com"})
+            ok_unknown = self.client.post("/api/auth/otp/request", json={"email": "nobody@gmail.com"})
+        self.assertEqual((ok_known.status_code, ok_known.json()), (ok_unknown.status_code, ok_unknown.json()))
+        self.assertEqual(ok_known.status_code, 200)
 
     def test_missing_resend_config_is_a_clear_error_never_a_mock_fallback(self) -> None:
         from auth.email_service import UnconfiguredEmailProvider, build_email_provider
@@ -1060,7 +1079,12 @@ class AuthPhase1BUnitAndSecurityTests(unittest.TestCase):
                 ), _capture_terminal() as terminal:
                     r = self.client.post("/api/auth/register/start", json=self._register_payload(email))
                 self.assertEqual(r.status_code, 503)
-                self.assertEqual(r.json()["detail"], EMAIL_SEND_FAILED_MESSAGE)
+                permanent = label in ("auth", "dropped at login", "no tls", "recipient", "partial")
+                self.assertEqual(r.json()["detail"], EMAIL_UNAVAILABLE_MESSAGE if permanent else EMAIL_SEND_FAILED_MESSAGE)
+                self.assertEqual(
+                    r.headers.get("x-taskpilot-auth-error"), "email_unavailable" if permanent else "email_send_failed"
+                )
+                self.assertEqual(r.headers.get("retry-after"), "120" if permanent else "30")
                 output = terminal()
                 for text in expected:
                     self.assertIn(text, output)

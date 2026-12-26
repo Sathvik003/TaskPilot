@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { History, RefreshCw, Trash2 } from 'lucide-react';
 import { cloudApi, formatBytes } from '../../services/cloudApi';
 import { DownloadLink, ErrorBanner } from './cloudShared';
+import { SkeletonSwap } from '../motion/Presence';
 
 const KIND_LABEL = { organizer: 'Organizer', converter: 'Converter' };
 
@@ -79,7 +80,8 @@ export default function CloudJobsView({ mode = 'history' }) {
 
       <ErrorBanner message={error} onDismiss={() => setError(null)} />
 
-      {jobs === null && <p className="text-xs text-[#85858D]">Loading...</p>}
+      {/* Placeholder rows hold the space until the list arrives, then fade into it (interaction 16). */}
+      <SkeletonSwap loading={jobs === null && !error} rows={3} rowHeight={88} label="Loading cloud jobs...">
       {jobs?.length === 0 && !error && <p className="text-xs text-[#85858D]">No cloud jobs yet.</p>}
 
       <div className="space-y-3">
@@ -114,6 +116,7 @@ export default function CloudJobsView({ mode = 'history' }) {
           </div>
         ))}
       </div>
+      </SkeletonSwap>
     </div>
   );
 }

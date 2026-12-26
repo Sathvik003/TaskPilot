@@ -1,0 +1,234 @@
+/* TaskPilot micro-interactions (see src/components/motion). Everything here is switched off
+   by the existing reduced-motion rules in index.css (transition/animation durations ~0). */
+
+:root {
+  --tp-spring: linear(0, 0.009, 0.035 2.1%, 0.141 4.4%, 0.723 12.9%, 0.938 16.7%, 1.017 19.4%, 1.067, 1.099 24.3%,
+    1.108 26%, 1.103, 1.088 30.9%, 1.006 41.5%, 0.987 47.1%, 0.982 52.6%, 0.999 72.4%, 1);
+  --tp-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 1. Button press spring: every enabled button shrinks slightly while pressed and springs
+   back past its size on release. Uses `scale` so existing transforms are untouched. */
+/* :where() keeps this at zero specificity: a button's own Tailwind transition classes win. */
+:where(button:not(:disabled):not([data-no-press])) {
+  transition-property: color, background-color, border-color, box-shadow, opacity, scale, translate;
+  transition-duration: 150ms, 150ms, 150ms, 150ms, 150ms, 520ms, 420ms;
+  transition-timing-function: ease, ease, ease, ease, ease, var(--tp-spring), var(--tp-spring);
+}
+:where(button:not(:disabled):not([data-no-press])):active {
+  scale: 0.96;
+  transition-duration: 150ms, 150ms, 150ms, 150ms, 150ms, 90ms, 420ms;
+  transition-timing-function: ease, ease, ease, ease, ease, ease-out, var(--tp-spring);
+}
+
+/* 2. Sliding tab indicator */
+.tp-tab-indicator {
+  border-radius: 0.75rem;
+  background: #ffffff;
+  border: 1px solid rgba(25, 26, 29, 0.12);
+  box-shadow: 0 1px 2px rgba(20, 20, 25, 0.06);
+}
+.tp-tab-indicator.tp-indicator-accent {
+  background: #7770e8;
+  border-color: #7770e8;
+  box-shadow: 0 6px 16px -8px rgba(119, 112, 232, 0.7);
+}
+.tp-tab-indicator.tp-indicator-soft {
+  background: rgba(119, 112, 232, 0.1);
+  border: 0;
+  box-shadow: inset 0 0 0 1px rgba(119, 112, 232, 0.18);
+}
+
+/* 5. Magnetic buttons */
+.tp-magnetic {
+  transition: translate 420ms var(--tp-spring), scale 520ms var(--tp-spring), background-color 150ms, box-shadow 150ms;
+}
+.tp-magnetic.tp-magnet-active {
+  transition: translate 120ms ease-out, scale 520ms var(--tp-spring), background-color 150ms, box-shadow 150ms;
+}
+
+/* 6. Mouse-following spotlight */
+.tp-spotlight {
+  position: relative;
+  isolation: isolate;
+}
+.tp-spotlight::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 260ms var(--tp-out);
+  background: radial-gradient(260px circle at var(--spot-x, 50%) var(--spot-y, 50%), rgba(119, 112, 232, 0.16), transparent 70%);
+  z-index: 0;
+}
+.tp-spotlight[data-spot='on']::after {
+  opacity: 1;
+}
+
+/* 7. Icon morphing */
+.tp-icon-morph > span {
+  transition: transform 420ms var(--tp-spring), opacity 220ms ease, filter 220ms ease;
+}
+.tp-icon-morph[data-morph='from'] .tp-icon-morph-b,
+.tp-icon-morph[data-morph='to'] .tp-icon-morph-a {
+  opacity: 0;
+  transform: rotate(-90deg) scale(0.4);
+  filter: blur(2px);
+}
+.tp-icon-morph[data-morph='to'] .tp-icon-morph-b {
+  transform: rotate(0deg) scale(1);
+}
+
+/* 8. Expanding buttons */
+.tp-expand-label {
+  display: grid;
+  grid-template-columns: 0fr;
+  opacity: 0;
+  overflow: hidden;
+  transition: grid-template-columns 320ms var(--tp-out), opacity 200ms ease;
+}
+.tp-expand-label > span {
+  min-width: 0;
+}
+.tp-expand-btn:hover .tp-expand-label,
+.tp-expand-btn:focus-visible .tp-expand-label,
+.tp-expand-btn[data-expanded='true'] .tp-expand-label {
+  grid-template-columns: 1fr;
+  opacity: 1;
+}
+
+/* 9. Direction-aware transitions */
+.tp-dir-forward {
+  animation: tpSlideFromRight 380ms var(--tp-out) both;
+}
+.tp-dir-back {
+  animation: tpSlideFromLeft 380ms var(--tp-out) both;
+}
+@keyframes tpSlideFromRight {
+  from { opacity: 0; transform: translateX(28px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes tpSlideFromLeft {
+  from { opacity: 0; transform: translateX(-28px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* 11. Drag and drop */
+.tp-dragging {
+  position: relative;
+  z-index: 5;
+  box-shadow: 0 16px 32px -14px rgba(20, 20, 25, 0.35);
+  scale: 1.015;
+  cursor: grabbing;
+}
+
+/* 15. Connected progress */
+.tp-step-line {
+  transition: width 520ms var(--tp-out);
+}
+.tp-step-active {
+  animation: tpStepPulse 1.8s ease-in-out infinite;
+}
+.tp-step-check {
+  animation: tpPop 360ms var(--tp-spring) both;
+}
+@keyframes tpStepPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(119, 112, 232, 0.35); }
+  50% { box-shadow: 0 0 0 5px rgba(119, 112, 232, 0); }
+}
+@keyframes tpPop {
+  from { transform: scale(0.3); opacity: 0; }
+  to { transform: scale(1); opacity: 1; }
+}
+
+/* 16. Skeleton to content */
+.tp-skeleton {
+  display: inline-block;
+  background: linear-gradient(90deg, rgba(25, 26, 29, 0.06) 25%, rgba(25, 26, 29, 0.11) 50%, rgba(25, 26, 29, 0.06) 75%);
+  background-size: 200% 100%;
+  animation: tpShimmer 1.3s linear infinite;
+}
+.tp-skeleton-out {
+  animation: tpFadeOut 300ms var(--tp-out) both;
+}
+.tp-content-in {
+  animation: tpFadeIn 320ms var(--tp-out) both;
+}
+@keyframes tpShimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+@keyframes tpFadeOut {
+  to { opacity: 0; }
+}
+@keyframes tpFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* 17. Real-time input feedback */
+.tp-live-status {
+  transition: opacity 200ms ease, transform 320ms var(--tp-spring);
+}
+.tp-live-status[data-state='idle'] {
+  opacity: 0;
+  transform: scale(0.5);
+}
+.tp-live-status[data-state='valid'],
+.tp-live-status[data-state='invalid'] {
+  opacity: 1;
+  transform: scale(1);
+}
+
+/* 21 / 23. Floating selection toolbar and selection stack */
+.tp-floating-toolbar[data-state='open'] {
+  animation: tpToolbarIn 420ms var(--tp-spring) both;
+}
+.tp-floating-toolbar[data-state='leaving'] {
+  animation: tpToolbarOut 200ms ease-in both;
+}
+.tp-stack-card {
+  transition: transform 360ms var(--tp-spring);
+  animation: tpStackIn 360ms var(--tp-spring) both;
+}
+@keyframes tpToolbarIn {
+  from { opacity: 0; transform: translateY(24px) scale(0.94); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes tpToolbarOut {
+  to { opacity: 0; transform: translateY(16px) scale(0.96); }
+}
+@keyframes tpStackIn {
+  from { opacity: 0; translate: 0 -10px; }
+  to { opacity: 1; translate: 0 0; }
+}
+
+/* 24. Empty-state transitions */
+.tp-swap-out {
+  animation: tpSwapOut 160ms ease-in both;
+}
+.tp-swap-in {
+  animation: tpFadeIn 260ms var(--tp-out) both;
+}
+.tp-empty-in {
+  animation: tpEmptyIn 420ms var(--tp-spring) both;
+}
+@keyframes tpSwapOut {
+  to { opacity: 0; transform: scale(0.98); }
+}
+@keyframes tpEmptyIn {
+  from { opacity: 0; transform: translateY(8px) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+
+/* 14. Theme reveal (View Transitions): the new theme is clipped in from the click point. */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+::view-transition-new(root) {
+  z-index: 2;
+}

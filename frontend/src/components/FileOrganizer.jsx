@@ -13,7 +13,6 @@ import {
   Copy,
   ChevronDown,
   ChevronRight,
-  ChevronLeft,
   ArrowRight,
   CheckCircle2,
   RefreshCw,
@@ -33,54 +32,17 @@ import { formatShortcutDisplay } from '../utils/conversionShortcuts';
 import { getVisibleRollbackNotifications } from '../utils/rollbackNotificationUtils';
 import OrganizationAnimation from './workspace/OrganizationAnimation';
 import FileDetailsPanel from './workspace/FileDetailsPanel';
+import PaginationControls from './workspace/PaginationControls';
 import {
   RollbackNotificationCard,
   RollbackResultBanner,
 } from './workspace/RollbackNotificationCard';
+import TabIndicator from './motion/TabIndicator';
 
 const PAGE_SIZE_PLAN = 50;
 const PAGE_SIZE_FILES = 50;
 const PAGE_SIZE_DUP = 25;
 const PAGE_SIZE_EMPTY = 40;
-
-function PaginationControls({ currentPage, totalItems, pageSize, onPageChange }) {
-  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
-  if (totalItems <= pageSize) return null;
-
-  const start = (currentPage - 1) * pageSize + 1;
-  const end = Math.min(totalItems, currentPage * pageSize);
-
-  return (
-    <div className="px-4 py-3 border-t border-[#191A1D]/[0.08] bg-[#F5F5F2]/70 flex items-center justify-between text-xs text-[#5A5B63]">
-      <span>
-        Showing <strong className="text-[#191A1D]">{start.toLocaleString()}</strong>–
-        <strong className="text-[#191A1D]">{end.toLocaleString()}</strong> of{' '}
-        <strong className="text-[#191A1D]">{totalItems.toLocaleString()}</strong> items
-      </span>
-      <div className="flex items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => onPageChange(Math.max(1, currentPage - 1))}
-          disabled={currentPage === 1}
-          className="px-2.5 py-1 rounded-lg bg-white border border-[#191A1D]/[0.1] disabled:opacity-40 hover:bg-[#EAEAE4] text-[#191A1D] flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed"
-        >
-          <ChevronLeft size={13} /> Prev
-        </button>
-        <span className="px-2 font-mono text-[11px] text-[#85858D]">
-          Page {currentPage} / {totalPages}
-        </span>
-        <button
-          type="button"
-          onClick={() => onPageChange(Math.min(totalPages, currentPage + 1))}
-          disabled={currentPage >= totalPages}
-          className="px-2.5 py-1 rounded-lg bg-white border border-[#191A1D]/[0.1] disabled:opacity-40 hover:bg-[#EAEAE4] text-[#191A1D] flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed"
-        >
-          Next <ChevronRight size={13} />
-        </button>
-      </div>
-    </div>
-  );
-}
 
 export default function FileOrganizer({ defaultTab = 'preview' }) {
   const {
@@ -1234,15 +1196,16 @@ export default function FileOrganizer({ defaultTab = 'preview' }) {
                 </button>
               </div>
 
-              {/* Navigation Tabs */}
-              <div className="flex flex-wrap items-center gap-2 border-b border-[#191A1D]/[0.08] pb-2">
+              {/* Navigation Tabs: the active card slides between tabs (interaction 2) */}
+              <div className="relative flex flex-wrap items-center gap-2 border-b border-[#191A1D]/[0.08] pb-2" role="tablist">
+                <TabIndicator activeKey={activeTab} />
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'preview'}
                   onClick={() => setActiveTab('preview')}
-                  className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                    activeTab === 'preview'
-                      ? 'bg-white text-[#191A1D] border border-[#191A1D]/[0.12] shadow-xs'
-                      : 'text-[#85858D] hover:text-[#191A1D] hover:bg-white/60'
+                  className={`relative z-[1] flex items-center gap-2 px-4 py-2 rounded-xl border border-transparent text-xs font-semibold transition-colors cursor-pointer ${
+                    activeTab === 'preview' ? 'text-[#191A1D]' : 'text-[#85858D] hover:text-[#191A1D] hover:bg-white/60'
                   }`}
                 >
                   <ArrowRight size={14} className={activeTab === 'preview' ? 'text-[#7770E8]' : ''} />
@@ -1254,11 +1217,11 @@ export default function FileOrganizer({ defaultTab = 'preview' }) {
 
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'duplicates'}
                   onClick={() => setActiveTab('duplicates')}
-                  className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                    activeTab === 'duplicates'
-                      ? 'bg-white text-[#191A1D] border border-[#191A1D]/[0.12] shadow-xs'
-                      : 'text-[#85858D] hover:text-[#191A1D] hover:bg-white/60'
+                  className={`relative z-[1] flex items-center gap-2 px-4 py-2 rounded-xl border border-transparent text-xs font-semibold transition-colors cursor-pointer ${
+                    activeTab === 'duplicates' ? 'text-[#191A1D]' : 'text-[#85858D] hover:text-[#191A1D] hover:bg-white/60'
                   }`}
                 >
                   <Copy size={14} className={activeTab === 'duplicates' ? 'text-amber-600' : ''} />
@@ -1272,11 +1235,11 @@ export default function FileOrganizer({ defaultTab = 'preview' }) {
 
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'empty'}
                   onClick={() => setActiveTab('empty')}
-                  className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                    activeTab === 'empty'
-                      ? 'bg-white text-[#191A1D] border border-[#191A1D]/[0.12] shadow-xs'
-                      : 'text-[#85858D] hover:text-[#191A1D] hover:bg-white/60'
+                  className={`relative z-[1] flex items-center gap-2 px-4 py-2 rounded-xl border border-transparent text-xs font-semibold transition-colors cursor-pointer ${
+                    activeTab === 'empty' ? 'text-[#191A1D]' : 'text-[#85858D] hover:text-[#191A1D] hover:bg-white/60'
                   }`}
                 >
                   <Folder size={14} className={activeTab === 'empty' ? 'text-teal-600' : ''} />
@@ -1295,11 +1258,11 @@ export default function FileOrganizer({ defaultTab = 'preview' }) {
 
                 <button
                   type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'files'}
                   onClick={() => setActiveTab('files')}
-                  className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-                    activeTab === 'files'
-                      ? 'bg-white text-[#191A1D] border border-[#191A1D]/[0.12] shadow-xs'
-                      : 'text-[#85858D] hover:text-[#191A1D] hover:bg-white/60'
+                  className={`relative z-[1] flex items-center gap-2 px-4 py-2 rounded-xl border border-transparent text-xs font-semibold transition-colors cursor-pointer ${
+                    activeTab === 'files' ? 'text-[#191A1D]' : 'text-[#85858D] hover:text-[#191A1D] hover:bg-white/60'
                   }`}
                 >
                   <Files size={14} className={activeTab === 'files' ? 'text-[#7770E8]' : ''} />

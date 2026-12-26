@@ -86,6 +86,75 @@ def parse_port(raw: Optional[str]) -> int:
     return port
 
 
+# The desktop backend is always the local one: this computer's files and local SQLite
+# databases. Set before the app is imported, so neither an inherited variable nor
+# backend/.env (python-dotenv never overrides a variable that is already set) can turn it
+# into the cloud service or point it at a remote database. The Electron supervisor sets the
+# same values; this is the second line of defence for any way the runner is started.
+DESKTOP_PINNED_ENV = {
+    "TASKPILOT_RUNTIME_MODE": "desktop",
+    "DATABASE_URL": "",
+    "TASKPILOT_DB_MIGRATIONS": "auto",
+}
+CLOUD_ROUTE_PREFIX = "/api/cloud"
+
+
+def pin_desktop_environment(environ=None) -> List[str]:
+    """Forces desktop mode; returns the names whose inherited value was overridden."""
+    env = os.environ if environ is None else environ
+    changed = [k for k, v in DESKTOP_PINNED_ENV.items() if k in env and env[k] != v]
+    env.update(DESKTOP_PINNED_ENV)
+    return sorted(changed)
+
+
+# Paths the cloud service always serves; used to ask each route whether it would answer.
+CLOUD_PROBE_PATHS = ("/api/cloud/limits", "/api/cloud/jobs", "/api/cloud/jobs/probe")
+
+
+def _route_paths(routes, prefix: str = "", depth: int = 0):
+    """Every route path, also inside included routers and mounts. Recent FastAPI versions
+    keep an included router as one entry (with no path of its own) that holds the
+    original router; older versions copy its routes into the app."""
+    if depth > 20:
+        return
+    for route in routes or []:
+        path = getattr(route, "path", None)
+        if isinstance(path, str) and path:
+            yield prefix + path
+        inner = getattr(route, "original_router", None)
+        if inner is not None:
+            context = getattr(route, "include_context", None)
+            yield from _route_paths(getattr(inner, "routes", None), prefix + str(getattr(context, "prefix", "") or ""), depth + 1)
+        elif getattr(route, "routes", None) and isinstance(path, str):
+            yield from _route_paths(route.routes, prefix + path, depth + 1)
+
+
+def _answers_cloud_path(route) -> bool:
+    matches = getattr(route, "matches", None)
+    if not callable(matches):
+        return False
+    for probe in CLOUD_PROBE_PATHS:
+        for method in ("GET", "POST"):
+            scope = {"type": "http", "path": probe, "method": method, "root_path": "", "headers": [], "query_string": b""}
+            try:
+                match, _child = matches(scope)
+            except Exception:
+                continue
+            if getattr(match, "value", match):
+                return True
+    return False
+
+
+def assert_desktop_app(app) -> None:
+    """Refuses to serve an app that exposes the cloud service's routes."""
+    routes = getattr(app, "routes", None) or []
+    for path in _route_paths(routes):
+        if path == CLOUD_ROUTE_PREFIX or path.startswith(CLOUD_ROUTE_PREFIX + "/"):
+            raise RuntimeError("The TaskPilot desktop backend must run in desktop mode, not as the cloud service.")
+    if any(_answers_cloud_path(route) for route in routes):
+        raise RuntimeError("The TaskPilot desktop backend must run in desktop mode, not as the cloud service.")
+
+
 def parse_app_ref(raw: Optional[str]) -> str:
     ref = (raw or DEFAULT_APP).strip()
     if not _APP_REF_RE.match(ref):
@@ -423,6 +492,10 @@ def main() -> int:
             pass
 
     port = parse_port(os.environ.get("TASKPILOT_BACKEND_PORT"))
+    overridden = pin_desktop_environment()
+    if overridden:
+        # Names only, never values (DATABASE_URL may hold a password).
+        print(f"desktop backend: ignored non-desktop settings: {', '.join(overridden)}", file=sys.stderr)
     if getattr(sys, "frozen", False):
         # Phase 4 Step 6: the installed backend (PyInstaller) always serves the bundled
         # main:app and imports only bundled code: no app override, nothing from the working
@@ -438,6 +511,7 @@ def main() -> int:
     from uvicorn.importer import import_from_string
 
     app = import_from_string(app_ref)
+    assert_desktop_app(app)
     gate = RequestGate(app, allowed_origins=cors_origins_of(app))
     config = uvicorn.Config(
         gate,

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { CloudOff, Loader2, PartyPopper, ShieldAlert, WifiOff, X } from 'lucide-react';
 import { AUTH_REQUIRED, useAuth } from '../../context/authStore';
 import { formatRemaining } from '../../services/desktopAuthBridge';
-import { AuthLayout, BrandMark, Notice, PrimaryButton } from './AuthUi';
+import { AuthLayout, BrandMark, Notice, PrimaryButton, ServerWarmupNotice } from './AuthUi';
 import AuthScreen from './AuthScreen';
 import GoogleConsentScreen from './GoogleConsentScreen';
 
@@ -38,14 +38,15 @@ function WelcomeToast({ welcome, onDismiss }) {
   );
 }
 
-function LoadingScreen() {
+function LoadingScreen({ waking = false }) {
   return (
     <div className="min-h-screen intro-desk-backdrop flex flex-col items-center justify-center gap-5" role="status">
       <BrandMark size="lg" />
       <p className="flex items-center gap-2 text-xs text-[#85858D]">
         <Loader2 size={14} className="animate-spin text-[#7770E8]" />
-        Checking your session…
+        {waking ? 'Waking up TaskPilot…' : 'Checking your session…'}
       </p>
+      {waking && <ServerWarmupNotice />}
     </div>
   );
 }
@@ -110,11 +111,21 @@ function DesktopSessionBanner({ desktop }) {
 }
 
 export default function AuthGate({ children }) {
-  const { status, unavailableReason, retry, welcome, dismissWelcome, isDesktop, desktop, capabilities, capabilitiesError } =
-    useAuth();
+  const {
+    status,
+    unavailableReason,
+    retry,
+    welcome,
+    dismissWelcome,
+    isDesktop,
+    desktop,
+    capabilities,
+    capabilitiesError,
+    serverWaking,
+  } = useAuth();
 
   if (!AUTH_REQUIRED) return children;
-  if (status === 'loading') return <LoadingScreen />;
+  if (status === 'loading') return <LoadingScreen waking={Boolean(serverWaking)} />;
   if (status === 'unavailable') return <UnavailableScreen reason={unavailableReason} onRetry={retry} />;
   if (status === 'onboarding') return <GoogleConsentScreen />;
   if (status !== 'authenticated') return <AuthScreen />;
@@ -122,7 +133,7 @@ export default function AuthGate({ children }) {
   // before it mounts, so it never falls back to calling a backend on the user's computer.
   if (!isDesktop && !capabilities) {
     if (capabilitiesError) return <UnavailableScreen reason={capabilitiesError} onRetry={retry} />;
-    return <LoadingScreen />;
+    return <LoadingScreen waking={Boolean(serverWaking)} />;
   }
 
   return (

@@ -58,3 +58,42 @@ class SecurityHeadersMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
+
+
+# ── Access-log redaction ───────────────────────────────────────────────
+# uvicorn's access log records each request's full path including the query string. On
+# the auth routes that string can hold one-time secrets: Google's authorization `code`
+# and `state` on /api/auth/google/callback. They are single-use, but they must still
+# never sit in a hosting provider's logs. Paths stay visible; only the query is replaced.
+
+import logging as _logging
+
+_REDACTED_QUERY_PREFIXES = ("/api/auth/",)
+
+
+def _redact_full_path(path: object) -> object:
+    if not isinstance(path, str) or "?" not in path:
+        return path
+    base = path.split("?", 1)[0]
+    if base.startswith(_REDACTED_QUERY_PREFIXES):
+        return f"{base}?[redacted]"
+    return path
+
+
+class AuthQueryRedactingFilter(_logging.Filter):
+    """Rewrites uvicorn access-log records: (client, method, full_path, http_version, status)."""
+
+    def filter(self, record: _logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3:
+            redacted = _redact_full_path(args[2])
+            if redacted is not args[2]:
+                record.args = args[:2] + (redacted,) + args[3:]
+        return True
+
+
+def install_access_log_redaction() -> None:
+    """Idempotent: adds the filter to uvicorn's access logger once."""
+    access = _logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, AuthQueryRedactingFilter) for f in access.filters):
+        access.addFilter(AuthQueryRedactingFilter())

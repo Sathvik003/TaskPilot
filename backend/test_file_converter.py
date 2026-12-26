@@ -889,7 +889,10 @@ class TestFileConverter(unittest.TestCase):
         self.assertIn("CloudCore Systems", combined_text)
         self.assertIn("PUBLICATIONS & EDUCATION", combined_text)
         self.assertGreaterEqual(len(wd_edit.tables), 1)
-        self.assertGreaterEqual(len(wd_edit.inline_shapes), 1)
+        # Phase 5: the layout engine positions pictures on the page (floating wp:anchor) instead
+        # of inline, so count both kinds of picture.
+        body_xml = wd_edit.element.body.xml
+        self.assertGreaterEqual(len(wd_edit.inline_shapes) + body_xml.count("<wp:anchor"), 1)
 
         # Page dimensions preserved (~A4: 8.27 x 11.69 in)
         sec0 = wd_edit.sections[0]

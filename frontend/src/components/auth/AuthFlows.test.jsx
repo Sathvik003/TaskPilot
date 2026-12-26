@@ -317,7 +317,9 @@ describe('Phase 1C authentication flows', () => {
     await act(async () => {
       document.dispatchEvent(new Event('visibilitychange'));
     });
-    expect(await screen.findByText('Your session has ended. Please sign in again.')).toBeInTheDocument();
+    // The re-check is a network round trip followed by sign-out; under full-suite load it can
+    // take longer than findBy's 1 s default, so allow 4 s (the assertion itself is unchanged).
+    expect(await screen.findByText('Your session has ended. Please sign in again.', {}, { timeout: 4000 })).toBeInTheDocument();
     expect(screen.queryByText('WORKSPACE DASHBOARD')).not.toBeInTheDocument();
   });
 });

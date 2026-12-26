@@ -93,7 +93,7 @@ describe('auth IPC', () => {
     });
     const { call } = register({ manager });
     expect(await call(AUTH_CHANNELS.verifyOtp, { email: 'a@b.co', otp: '123456', purpose: 'login' })).toEqual({
-      ok: false, error: { message: 'Invalid or expired code.', status: 401, retryAfterSeconds: null, isNetworkError: false },
+      ok: false, error: { message: 'Invalid or expired code.', status: 401, retryAfterSeconds: null, isNetworkError: false, code: null },
     });
     const hidden = await call(AUTH_CHANNELS.logout);
     expect(hidden.error.message).toBe('Something went wrong. Please try again.');

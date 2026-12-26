@@ -1,7 +1,7 @@
 'use strict';
 /**
  * TaskPilot preload (sandboxed, contextIsolation). Exposes only window.electronAPI with
- * the four file helpers the React app already uses, plus (Phase 1D-2) electronAPI.auth.
+ * the file helpers the React app uses, plus (Phase 1D-2) electronAPI.auth.
  * No Node.js APIs, no ipcRenderer, no generic "send any channel" function reaches the page.
  *
  * electronAPI.auth only carries requests and status: tokens, authorization codes, the
@@ -81,6 +81,8 @@ const optimizer = Object.freeze({
 const electronAPI = Object.freeze({
   openPath: (filePath) => ipcRenderer.invoke('taskpilot:open-path', asText(filePath)),
   selectFiles: () => ipcRenderer.invoke('taskpilot:select-files'),
+  selectFolder: (purpose) =>
+    ipcRenderer.invoke('taskpilot:select-folder', purpose === 'destination' ? 'destination' : 'organize'),
   getClipboardFiles: () => ipcRenderer.invoke('taskpilot:get-clipboard-files'),
   saveFileAs: (sourcePath) => ipcRenderer.invoke('taskpilot:save-file-as', asText(sourcePath)),
   auth,

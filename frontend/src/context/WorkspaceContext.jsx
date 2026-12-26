@@ -253,6 +253,33 @@ export function WorkspaceProvider({ children }) {
     [converterPaths, inspectConverterSelection],
   );
 
+  // Reorders the selected files (drag and drop). Only the list order changes: the order is
+  // what a merge uses, and no file is touched. No re-inspection is needed (same files).
+  const reorderConverterFiles = useCallback((from, to) => {
+    if (from === to) return;
+    const move = (list) => {
+      const next = [...list];
+      if (from < 0 || from >= next.length || to < 0 || to >= next.length) return list;
+      const [item] = next.splice(from, 1);
+      next.splice(to, 0, item);
+      return next;
+    };
+    setConverterInspection((prev) => (prev?.files ? { ...prev, files: move(prev.files) } : prev));
+    setConverterPaths((prev) => move(prev));
+  }, []);
+
+  // Undo of "remove from list": puts the path back at its old position and inspects again.
+  const restoreConverterFilePath = useCallback(
+    async (path, index) => {
+      if (!path || converterPaths.includes(path)) return null;
+      const next = [...converterPaths];
+      next.splice(Math.max(0, Math.min(index, next.length)), 0, path);
+      setConverterPaths(next);
+      return inspectConverterSelection(next);
+    },
+    [converterPaths, inspectConverterSelection],
+  );
+
   const clearConverterFiles = useCallback(() => {
     setConverterPaths([]);
     setConverterInspection(null);
@@ -1155,6 +1182,8 @@ export function WorkspaceProvider({ children }) {
       refreshConversionHistory,
       addConverterFilePaths,
       removeConverterFilePath,
+      reorderConverterFiles,
+      restoreConverterFilePath,
       clearConverterFiles,
       converterShortcut,
       isCapturingShortcut,
@@ -1240,6 +1269,8 @@ export function WorkspaceProvider({ children }) {
       refreshConversionHistory,
       addConverterFilePaths,
       removeConverterFilePath,
+      reorderConverterFiles,
+      restoreConverterFilePath,
       clearConverterFiles,
       converterShortcut,
       isCapturingShortcut,

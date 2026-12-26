@@ -20,6 +20,22 @@ import ConversionProgress from './ConversionProgress';
 import ConversionCompleteView from './ConversionCompleteView';
 import ConversionHistory from './ConversionHistory';
 import { useSaveAsAction } from './useSaveAsAction';
+import ConnectedSteps from '../motion/ConnectedSteps';
+
+const CONVERTER_STEPS = ['Add files', 'Choose format', 'Convert', 'Done'];
+
+/** Where the converter workflow is, for the connected progress indicator. */
+function converterStep({ job, hasFiles, hasTarget }) {
+  if (job && ['QUEUED', 'PROCESSING'].includes(job.status)) {
+    const total = (job.items || []).length || 1;
+    const finished = (job.completed_count || 0) + (job.failed_count || 0);
+    return { current: 2, fraction: finished / total, failed: false };
+  }
+  if (job) return { current: job.status === 'FAILED' ? 2 : 4, fraction: 0, failed: job.status === 'FAILED' };
+  if (hasTarget) return { current: 2, fraction: 0, failed: false };
+  if (hasFiles) return { current: 1, fraction: 0, failed: false };
+  return { current: 0, fraction: 0, failed: false };
+}
 
 /**
  * Full TaskPilot File Converter workspace combining multi-source intake
@@ -40,6 +56,8 @@ export default function FileConverterView() {
     refreshConversionHistory,
     addConverterFilePaths,
     removeConverterFilePath,
+    reorderConverterFiles,
+    restoreConverterFilePath,
     clearConverterFiles,
     converterShortcut,
     reducedMotion,
@@ -338,6 +356,19 @@ export default function FileConverterView() {
         </div>
       </div>
 
+      {/* Connected progress through the workflow */}
+      <div className="desk-card rounded-2xl px-5 py-3.5">
+        <ConnectedSteps
+          label="Conversion steps"
+          steps={CONVERTER_STEPS}
+          {...converterStep({
+            job: activeConversionJob,
+            hasFiles: converterPaths.length > 0,
+            hasTarget: Boolean(resolvedSelectedTarget),
+          })}
+        />
+      </div>
+
       {/* Optional Software Notice (strictly honest capability status) */}
       {capabilities && !hasLibreOffice && (
         <div className="px-4 py-2.5 rounded-2xl bg-white border border-[#191A1D]/[0.08] flex items-center gap-2.5 text-xs text-[#5A5B63]">
@@ -367,20 +398,23 @@ export default function FileConverterView() {
         intakeNotice={intakeNotice}
       />
 
-      {/* Selected Files List */}
-      {converterPaths.length > 0 && (
-        <ConversionFileList
-          files={inspectedFiles}
-          onRemoveFile={(p) => {
-            removeConverterFilePath(p);
-            setSelectedTarget(null);
-          }}
-          onClearAll={() => {
-            clearConverterFiles();
-            setSelectedTarget(null);
-          }}
-        />
-      )}
+      {/* Selected Files List (stays mounted so "Undo" works after the last file is removed) */}
+      <ConversionFileList
+        files={converterPaths.length > 0 ? inspectedFiles : []}
+        onRemoveFile={(p) => {
+          removeConverterFilePath(p);
+          setSelectedTarget(null);
+        }}
+        onRestoreFile={(p, index) => {
+          restoreConverterFilePath(p, index);
+          setSelectedTarget(null);
+        }}
+        onReorder={(from, to) => reorderConverterFiles(from, to)}
+        onClearAll={() => {
+          clearConverterFiles();
+          setSelectedTarget(null);
+        }}
+      />
 
       {/* Circular Radial Conversion Wheel + Explicit Confirmation */}
       {converterPaths.length > 0 && (

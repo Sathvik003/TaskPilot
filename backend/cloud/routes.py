@@ -10,11 +10,13 @@ another user, and another user's job or file answers exactly like a missing one 
 from __future__ import annotations
 
 import mimetypes
+import os
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from auth.dependencies import get_auth_service, get_current_principal, require_cloud_upload_auth, require_csrf
 
@@ -49,6 +51,14 @@ class ExportRequest(BaseModel):
     approved_moves: List[str] = Field(default_factory=list, max_length=5000)
     approved_duplicates: List[str] = Field(default_factory=list, max_length=5000)
     approved_empty_files: List[str] = Field(default_factory=list, max_length=5000)
+    approved_empty_folders: List[str] = Field(default_factory=list, max_length=5000)
+    # "all" (default, the original combined export) or one page's own export:
+    # "organize", "duplicates", "empty"
+    scope: str = Field(default="all", pattern="^(all|organize|duplicates|empty)$")
+
+
+class FoldersRequest(BaseModel):
+    paths: List[str] = Field(default_factory=list, max_length=5000)
 
 
 class ConvertRequest(BaseModel):
@@ -58,10 +68,14 @@ class ConvertRequest(BaseModel):
 
 @router.get("/limits")
 def cloud_limits(principal=Depends(get_current_principal), svc: CloudService = Depends(get_cloud_service)):
+    from conversion.conversion_service import ALL_SUPPORTED_SOURCE_EXTS
+
     s = svc.settings
     return {"max_file_bytes": s.max_file_bytes, "max_batch_bytes": s.max_batch_bytes,
             "max_files_per_job": s.max_files_per_job, "job_ttl_seconds": s.job_ttl_seconds,
-            "max_active_jobs": s.max_active_jobs_per_user}
+            "max_active_jobs": s.max_active_jobs_per_user,
+            # The file picker offers exactly what the converter accepts (uploads are checked again).
+            "converter_extensions": list(ALL_SUPPORTED_SOURCE_EXTS)}
 
 
 @router.get("/jobs")
@@ -147,7 +161,31 @@ def export(job_id: str, body: ExportRequest, principal=Depends(require_csrf), sv
     try:
         return svc.public_job(svc.start_export(user_id=_uid(principal), job_id=job_id, approved_moves=body.approved_moves,
                                                approved_duplicates=body.approved_duplicates,
-                                               approved_empty_files=body.approved_empty_files))
+                                               approved_empty_files=body.approved_empty_files,
+                                               approved_empty_folders=body.approved_empty_folders, scope=body.scope))
+    except CloudJobError as exc:
+        raise _fail(exc) from None
+
+
+@router.post("/jobs/{job_id}/export-preview")
+def export_preview(job_id: str, body: ExportRequest, principal=Depends(require_csrf),
+                   svc: CloudService = Depends(get_cloud_service)):
+    """What the export would contain (validated like the export; nothing is built)."""
+    try:
+        return svc.preview_export(user_id=_uid(principal), job_id=job_id, scope=body.scope,
+                                  approved_moves=body.approved_moves, approved_duplicates=body.approved_duplicates,
+                                  approved_empty_files=body.approved_empty_files,
+                                  approved_empty_folders=body.approved_empty_folders)
+    except CloudJobError as exc:
+        raise _fail(exc) from None
+
+
+@router.post("/jobs/{job_id}/folders")
+def declare_folders(job_id: str, body: FoldersRequest, principal=Depends(require_csrf),
+                    svc: CloudService = Depends(get_cloud_service)):
+    """Folders of a picked directory, so empty folders can be detected (organizer jobs)."""
+    try:
+        return svc.declare_folders(user_id=_uid(principal), job_id=job_id, paths=body.paths)
     except CloudJobError as exc:
         raise _fail(exc) from None
 
@@ -180,6 +218,24 @@ def _file(svc: CloudService, principal, job_id: str, file_id: str):
 def download(job_id: str, file_id: str, principal=Depends(get_current_principal), svc: CloudService = Depends(get_cloud_service)):
     rec, path = _file(svc, principal, job_id, file_id)
     return FileResponse(path=path, media_type="application/octet-stream", filename=rec["display_name"], headers=_SAFE_HEADERS)
+
+
+@router.get("/jobs/{job_id}/outputs.zip")
+def download_all_outputs(job_id: str, principal=Depends(get_current_principal), svc: CloudService = Depends(get_cloud_service)):
+    """Every converted file of a job in one ZIP (e.g. all pages of a PDF converted to images)."""
+    try:
+        path, name = svc.outputs_zip(user_id=_uid(principal), job_id=job_id)
+    except CloudJobError as exc:
+        raise _fail(exc) from None
+    return FileResponse(path=path, media_type="application/zip", filename=name, headers=_SAFE_HEADERS,
+                        background=BackgroundTask(_remove_quietly, str(path)))
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 @router.get("/jobs/{job_id}/files/{file_id}/content")

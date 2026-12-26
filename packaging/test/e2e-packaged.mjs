@@ -105,6 +105,9 @@ async function launch(label) {
     TASKPILOT_DB_PATH: path.join(workDir, 'hijack.db'),
     PYTHONPATH: path.join(workDir, 'evil'),
     GEMINI_API_KEY: 'synthetic-not-a-key',
+    // Phase 4: cloud settings must not switch the installed backend out of desktop mode.
+    TASKPILOT_RUNTIME_MODE: 'cloud',
+    DATABASE_URL: 'postgresql://synthetic:none@127.0.0.1:9/none',
   };
   const out = fs.openSync(path.join(workDir, `electron-${label}.log`), 'w');
   app = spawn(exe, [`--remote-debugging-port=${CDP_PORT}`], { env, stdio: ['ignore', out, out], windowsHide: false });
@@ -237,7 +240,7 @@ async function run1() {
   check('app:// path traversal refused', page.trav !== 200 && page.trav2 !== 200, `${page.trav}/${page.trav2}`);
   check('app:// missing asset is 404, POST refused', page.missing === 404 && page.post !== 200, `${page.missing}/${page.post}`);
   check('no dev server / Node in the page', page.viteClient === 'blocked' && page.nodeRequire === 'undefined' && page.process === 'undefined', JSON.stringify(page));
-  check('preload bridge unchanged', page.bridge.join(',') === 'auth,getClipboardFiles,openPath,optimizer,saveFileAs,selectFiles', page.bridge.join(','));
+  check('preload bridge: file helpers (with the Phase 4 folder dialog), auth and optimizer only', page.bridge.join(',') === 'auth,getClipboardFiles,openPath,optimizer,saveFileAs,selectFiles,selectFolder', page.bridge.join(','));
 
   const home = await api('GET', '/');
   check('bundled backend on 127.0.0.1:8000 (env port override ignored)', home.status === 200 && /TaskPilot backend is running/.test(JSON.stringify(home.json)), JSON.stringify(home));
@@ -246,6 +249,8 @@ async function run1() {
   const localJwks = await api('GET', '/api/auth/jwks');
   const localOpt = await api('POST', '/optimize', { code: 'x' });
   check('verify-only backend: no docs, no local auth routes, no local optimizer', docs.status === 404 && localAuth.status === 404 && localJwks.status === 404 && [404, 405].includes(localOpt.status), `${docs.status}/${localAuth.status}/${localJwks.status}/${localOpt.status}`);
+  const cloudRoute = await api('GET', '/api/cloud/limits');
+  check('desktop mode despite TASKPILOT_RUNTIME_MODE=cloud / DATABASE_URL: no /api/cloud routes', cloudRoute.status === 404, cloudRoute.status);
   const anon = await api('GET', '/organizer/sessions');
   check('signed out: local data refused (401)', anon.status === 401, anon.status);
   // fetch() drops a custom Host header, so use a raw request.
@@ -289,6 +294,11 @@ async function run1() {
   // Organizer: scan → organize (temp folder only) → history.
   const token = await organizerToken();
   check('organizer auth token issued', !!token);
+  for (const forbidden of [process.env.SystemRoot || 'C:\\Windows', process.env.APPDATA, 'C:\\']) {
+    if (!forbidden) continue;
+    const refused = await api('POST', '/organizer/scan', { folder_path: forbidden, include_subfolders: false, detect_duplicates: false, generate_plan: false }, token);
+    check(`scan of a protected location refused (${forbidden.length > 3 ? path.basename(forbidden) : 'drive root'})`, refused.status === 400, refused.status);
+  }
   const filesDir = path.join(workDir, 'files');
   const scan = await api('POST', '/organizer/scan', { folder_path: filesDir, include_subfolders: true, detect_duplicates: true, generate_plan: true }, token);
   check('organizer scan', scan.status === 200, scan.status + ' ' + (scan.text || JSON.stringify(scan.json).slice(0, 200)));

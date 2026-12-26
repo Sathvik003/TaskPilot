@@ -14,6 +14,7 @@ import { useWorkspace } from '../../context/workspaceStore';
 import { accountInitials, useSignedInAccount } from '../../context/authStore';
 import { getRollbackJobNotificationId } from '../../utils/rollbackNotificationUtils';
 import ViewportPopover from './ViewportPopover';
+import ThemeToggle from '../motion/ThemeToggle';
 
 const WORKSPACE_TITLES = {
   dashboard: 'Workspace Holder',
@@ -232,6 +233,8 @@ export default function TopBar() {
             </>
           )}
         </div>
+
+        <ThemeToggle />
 
         {/* Notifications Bell */}
         <div ref={notifRef} className="relative">

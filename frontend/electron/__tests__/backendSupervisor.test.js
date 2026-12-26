@@ -295,3 +295,29 @@ describe('BackendSupervisor activity and shutdown', () => {
     expect(killed).toEqual([sup.pid]);
   });
 });
+
+describe('Phase 4: duplicate backends and startup messages', () => {
+  it('never starts a second backend: start() refuses while running, a second supervisor sees the port taken', async () => {
+    const { sup, port } = await makeSupervisor();
+    await sup.start();
+    const firstPid = sup.pid;
+    await expect(sup.start()).rejects.toThrow(/already running/);
+    expect(sup.pid).toBe(firstPid);
+    const second = new BackendSupervisor({ spec: { command: process.execPath, args: [FAKE], cwd: here, env: {} }, port });
+    await expect(second.start()).rejects.toMatchObject({ code: 'PORT_IN_USE' });
+    expect(second.owned).toBe(false);
+  });
+
+  it('explains a damaged installation instead of a Python error', async () => {
+    const port = await freePort();
+    const spec = { command: path.join(here, 'taskpilot-backend.exe'), args: [], cwd: here, env: {}, missingCode: 'BACKEND_MISSING' };
+    const err = await new BackendSupervisor({ spec, port }).start().catch((e) => e);
+    expect(err.code).toBe('BACKEND_MISSING');
+    expect(err.message).toMatch(/installation is incomplete.*Reinstall TaskPilot/);
+    const dirErr = await new BackendSupervisor({ spec: { ...spec, cwd: path.join(here, 'nope') }, port }).start().catch((e) => e);
+    expect(dirErr.code).toBe('BACKEND_MISSING');
+    const devErr = await new BackendSupervisor({ spec: { ...spec, missingCode: 'PYTHON_NOT_FOUND' }, port }).start().catch((e) => e);
+    expect(devErr.code).toBe('PYTHON_NOT_FOUND');
+    expect(devErr.message).toMatch(/Create backend\/venv/);
+  });
+});

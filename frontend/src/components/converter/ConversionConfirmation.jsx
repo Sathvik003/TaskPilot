@@ -1,4 +1,6 @@
+import { useRef } from 'react';
 import { FolderOpen, Play, ShieldCheck, AlertTriangle, RefreshCw, FileEdit, Image as ImageIcon } from 'lucide-react';
+import { useMagnetic } from '../motion/pointerEffects';
 
 /**
  * Explicit pre-conversion confirmation panel showing target format, conversion mode options
@@ -20,6 +22,8 @@ export default function ConversionConfirmation({
   starting = false,
   error = null,
 }) {
+  const convertRef = useRef(null);
+  useMagnetic(convertRef); // the primary action leans toward a nearby mouse pointer
   if (!selectedTargetOption || validCount === 0) return null;
 
   const modeOptions = selectedTargetOption.mode_options || [];
@@ -175,6 +179,7 @@ export default function ConversionConfirmation({
           </button>
         )}
         <button
+          ref={convertRef}
           type="button"
           onClick={onConfirm}
           disabled={starting}

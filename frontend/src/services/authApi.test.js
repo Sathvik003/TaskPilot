@@ -88,7 +88,8 @@ describe('authApi', () => {
     vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new TypeError('Failed to fetch'))));
     const netErr = await authApi.me().catch((e) => e);
     expect(netErr.isNetworkError).toBe(true);
-    expect(netErr.message).toMatch(/Cannot reach/);
+    expect(netErr.message).toMatch(/No connection to the TaskPilot server/);
+    expect(netErr.message).not.toMatch(/backend is running/);
   });
 
   it('builds a same-origin Google start URL for the web platform', () => {

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AuthContext } from './authStore';
-import { AUTH_ERROR_MESSAGES, AuthApiError, authApi, setCsrfToken } from '../services/authApi';
+import { AUTH_ERROR_MESSAGES, AuthApiError, authApi, onServerWarmup, setCsrfToken } from '../services/authApi';
 import { getDesktopAuthBridge } from '../services/desktopAuthBridge';
 import { DesktopAuthProvider } from './DesktopAuthContext';
 
@@ -65,6 +65,9 @@ function WebAuthProvider({ children }) {
   });
   const [capabilities, setCapabilities] = useState(null);
   const [capabilitiesError, setCapabilitiesError] = useState(null);
+  // True while a request has gone unanswered for a few seconds (the hosted server is waking up).
+  const [serverWaking, setServerWaking] = useState(false);
+  useEffect(() => onServerWarmup(setServerWaking), []);
 
   const lastCheckRef = useRef(0);
   const channelRef = useRef(null);
@@ -316,6 +319,7 @@ function WebAuthProvider({ children }) {
     () => ({
       ...state,
       isDesktop: false,
+      serverWaking,
       capabilities,
       capabilitiesError,
       reloadCapabilities: loadCapabilities,
@@ -334,6 +338,7 @@ function WebAuthProvider({ children }) {
     }),
     [
       state,
+      serverWaking,
       capabilities,
       capabilitiesError,
       loadCapabilities,

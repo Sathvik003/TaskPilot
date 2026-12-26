@@ -8,7 +8,8 @@
  * - Every argument is validated and copied field by field; nothing else reaches the
  *   session manager.
  * - Replies are { ok: true, data } or { ok: false, error: { message, status,
- *   retryAfterSeconds, isNetworkError } }. Messages are user-facing text only.
+ *   retryAfterSeconds, isNetworkError, code } }. Messages are user-facing text only;
+ *   code is one of a few known API error codes (e.g. email_unavailable) or null.
  * - The renderer never receives tokens, codes, the PKCE verifier, the onboarding token
  *   or lease contents: only AuthManager.getStatus() and public account/session data.
  */
@@ -109,6 +110,8 @@ const validators = {
   },
 };
 
+const REPLY_ERROR_CODES = new Set(['email_unavailable', 'email_send_failed']);
+
 function toReplyError(err) {
   if (err instanceof AuthUserError) {
     return {
@@ -116,9 +119,10 @@ function toReplyError(err) {
       status: err.status || 0,
       retryAfterSeconds: err.retryAfterSeconds || null,
       isNetworkError: Boolean(err.isNetworkError),
+      code: REPLY_ERROR_CODES.has(err.code) ? err.code : null,
     };
   }
-  return { message: 'Something went wrong. Please try again.', status: 0, retryAfterSeconds: null, isNetworkError: false };
+  return { message: 'Something went wrong. Please try again.', status: 0, retryAfterSeconds: null, isNetworkError: false, code: null };
 }
 
 /** Registers the auth handlers; returns the channel list. */

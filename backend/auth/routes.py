@@ -6,6 +6,7 @@ TaskPilot Cloud Authentication API Router (/api/auth/*)
 from __future__ import annotations
 
 import logging
+import re
 import urllib.parse
 from typing import Optional
 
@@ -71,10 +72,31 @@ def _set_web_session_cookie(response: Response, svc: AuthService, raw_cookie: st
 
 
 def _clear_web_session_cookie(response: Response, svc: AuthService) -> None:
+    # Same attributes as _set_web_session_cookie. Browsers ignore a deletion that lacks
+    # Secure for a __Host-/__Secure- cookie, and some match on SameSite/HttpOnly too.
     response.delete_cookie(
         key=svc.settings.cookie_name,
-        domain=svc.settings.cookie_domain,
         path="/",
+        domain=svc.settings.cookie_domain,
+        secure=svc.settings.cookie_secure,
+        httponly=True,
+        samesite=svc.settings.cookie_samesite,  # type: ignore[arg-type]
+    )
+
+
+OAUTH_TX_COOKIE = "tp_oauth_tx"
+OAUTH_TX_COOKIE_PATH = "/api/auth/google"
+
+
+def _clear_oauth_tx_cookie(response: Response, svc: AuthService) -> None:
+    """Deletes tp_oauth_tx with the attributes it was set with (see google_oauth_start)."""
+    response.delete_cookie(
+        key=OAUTH_TX_COOKIE,
+        path=OAUTH_TX_COOKIE_PATH,
+        domain=svc.settings.cookie_domain,
+        secure=svc.settings.cookie_secure,
+        httponly=True,
+        samesite="lax",
     )
 
 
@@ -86,9 +108,24 @@ def _google_configured(svc: AuthService) -> bool:
     return True
 
 
+# Seconds the client should wait before offering "send code" again after a failed send.
+EMAIL_RETRY_AFTER_TRANSIENT = 30
+EMAIL_RETRY_AFTER_PERMANENT = 120
+
+
 def _email_unavailable(err: EmailDeliveryError) -> HTTPException:
     # The message is user-safe (see EmailDeliveryError); details are in the server log.
-    return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(err))
+    # X-TaskPilot-Auth-Error lets the web app tell "email sign-in is unavailable, use
+    # Google" (permanent) from "try again shortly" (transient) without parsing text.
+    permanent = bool(getattr(err, "permanent", False))
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=str(err),
+        headers={
+            "Retry-After": str(EMAIL_RETRY_AFTER_PERMANENT if permanent else EMAIL_RETRY_AFTER_TRANSIENT),
+            "X-TaskPilot-Auth-Error": "email_unavailable" if permanent else "email_send_failed",
+        },
+    )
 
 
 @router.get("/capabilities", response_model=AuthCapabilitiesResponse)
@@ -230,20 +267,41 @@ def google_oauth_start(
         resp = RedirectResponse(url=auth_url, status_code=status.HTTP_302_FOUND)
         if platform == "web":
             resp.set_cookie(
-                key="tp_oauth_tx",
+                key=OAUTH_TX_COOKIE,
                 value=state,
                 max_age=svc.settings.oauth_tx_ttl_seconds,
                 httponly=True,
                 secure=svc.settings.cookie_secure,
                 samesite="lax",
                 domain=svc.settings.cookie_domain,
-                path="/api/auth/google",
+                path=OAUTH_TX_COOKIE_PATH,
             )
         return resp
     except (AuthValidationError, GoogleOAuthError) as val_err:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err)) from val_err
     except RuntimeError as cfg_err:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(cfg_err)) from cfg_err
+
+
+_OAUTH_ERROR_CODE_RE = re.compile(r"^[a-z_]{1,40}$")
+
+
+def _safe_oauth_error_code(value: Optional[str]) -> str:
+    """Google's ?error= value is attacker-controllable: log it only if it looks like a code."""
+    if not value:
+        return ""
+    return value if _OAUTH_ERROR_CODE_RE.match(value) else "(unrecognised)"
+
+
+def _log_google_callback_failure(reason: str, *, is_web_flow: bool, detail: str = "") -> None:
+    """Server-side diagnostics for a failed Google callback. Never logs the authorization
+    code, state, tokens, cookies or email addresses; only a reason and a fixed message."""
+    logger.warning(
+        "Google sign-in callback failed: reason=%s flow=%s%s",
+        reason,
+        "web" if is_web_flow else "desktop-or-no-state-cookie",
+        f" detail={detail}" if detail else "",
+    )
 
 
 def _web_oauth_error_redirect(svc: AuthService, reason: str) -> RedirectResponse:
@@ -277,9 +335,14 @@ def google_oauth_callback(
     # A browser that started a *web* sign-in carries the tp_oauth_tx cookie. For those
     # users, failures are sent back to the app UI instead of showing raw JSON errors.
     # Desktop (loopback/PKCE) flows keep JSON errors until the Phase 1D bridge exists.
-    is_web_flow = bool(request.cookies.get("tp_oauth_tx"))
+    is_web_flow = bool(request.cookies.get(OAUTH_TX_COOKIE))
 
     if error or not code or not state:
+        _log_google_callback_failure(
+            "provider_error" if error else "incomplete_response",
+            is_web_flow=is_web_flow,
+            detail=_safe_oauth_error_code(error),
+        )
         if is_web_flow:
             return _web_oauth_error_redirect(svc, "google_cancelled" if error else "google_failed")
         if error and state:
@@ -296,7 +359,7 @@ def google_oauth_callback(
         result = svc.handle_google_callback(
             code=code,
             state=state,
-            expected_web_state=request.cookies.get("tp_oauth_tx"),
+            expected_web_state=request.cookies.get(OAUTH_TX_COOKIE),
             device_label=None,
             user_agent=request.headers.get("user-agent"),
             ip_address=get_client_ip(request),
@@ -307,6 +370,8 @@ def google_oauth_callback(
             desk_err.redirect_uri, {"error": desk_err.error_code, "state": desk_err.client_state}
         )
     except (AuthenticationFailedError, GoogleOAuthError) as auth_err:
+        # The messages of these two errors are fixed strings (no tokens, codes or emails).
+        _log_google_callback_failure(type(auth_err).__name__, is_web_flow=is_web_flow, detail=str(auth_err))
         if is_web_flow:
             return _web_oauth_error_redirect(svc, "google_failed")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(auth_err)) from auth_err
@@ -314,7 +379,7 @@ def google_oauth_callback(
     outcome = result["outcome"]
     if outcome == "web_authenticated":
         redirect = RedirectResponse(url=f"{svc.settings.web_app_base_url}/", status_code=status.HTTP_302_FOUND)
-        redirect.delete_cookie(key="tp_oauth_tx", domain=svc.settings.cookie_domain, path="/api/auth/google")
+        _clear_oauth_tx_cookie(redirect, svc)
         _retire_previous_web_session(request, svc, result["session_cookie"])
         _set_web_session_cookie(redirect, svc, result["session_cookie"])
         return redirect
@@ -329,7 +394,7 @@ def google_oauth_callback(
             url=f"{svc.settings.web_app_base_url}/auth/consent?{params}",
             status_code=status.HTTP_302_FOUND,
         )
-        redirect.delete_cookie(key="tp_oauth_tx", domain=svc.settings.cookie_domain, path="/api/auth/google")
+        _clear_oauth_tx_cookie(redirect, svc)
         return redirect
 
     return _desktop_loopback_redirect(

@@ -1,7 +1,8 @@
 // @vitest-environment node
 /**
- * One committed source for the deployment's addresses: placeholders fail closed, and
- * vercel.json (proxy target + CSP) always agrees with deployment.config.json.
+ * One committed source for the deployment's addresses: the committed values are the real
+ * production addresses, placeholders still fail closed, and vercel.json (proxy target +
+ * CSP) always agrees with deployment.config.json.
  */
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -19,17 +20,35 @@ import {
   vercelJsonProblems,
 } from './deploymentConfig.mjs';
 
+// The production addresses configured in commit 1f9c954 ("Configure production Vercel and
+// Render URLs"). A change to deployment.config.json must be deliberate and update these too.
+const PRODUCTION = {
+  webOrigin: 'https://taskpilot-web-chi.vercel.app',
+  apiOrigin: 'https://taskpilot-api-a9sf.onrender.com',
+};
+const PLACEHOLDERS = { webOrigin: 'https://taskpilot-web.invalid', apiOrigin: 'https://taskpilot-api.invalid' };
+const viteBin = (dir) => path.join(dir, 'node_modules', 'vite', 'bin', 'vite.js');
+const buildEnv = () => {
+  const env = { ...process.env, VERCEL: '1' };
+  delete env.VITE_AUTH_API_BASE_URL; // must be empty on Vercel (see vite.config.js)
+  return env;
+};
+
 const WEB = 'https://taskpilot-web.vercel.app';
 const API = 'https://taskpilot-api.onrender.com';
 const committedVercel = () => JSON.parse(fs.readFileSync(VERCEL_JSON_PATH, 'utf8'));
 const csp = (v) => v.headers.flatMap((b) => b.headers).find((h) => h.key === 'Content-Security-Policy').value;
 
 describe('deployment addresses', () => {
-  it('the committed values are placeholders that every production build refuses', () => {
+  it('the committed values are the configured production addresses and pass validation', () => {
     const committed = readDeploymentConfig();
-    expect(committed.webOrigin).toMatch(/\.invalid$/);
-    expect(committed.apiOrigin).toMatch(/\.invalid$/);
-    expect(() => validateDeploymentConfig(committed)).toThrow(/placeholder/);
+    expect(committed).toEqual(PRODUCTION);
+    expect(validateDeploymentConfig(committed)).toEqual(PRODUCTION);
+  });
+
+  it('placeholder addresses are still refused', () => {
+    expect(() => validateDeploymentConfig(PLACEHOLDERS)).toThrow(/placeholder/);
+    expect(() => validateDeploymentConfig({ ...PRODUCTION, apiOrigin: PLACEHOLDERS.apiOrigin })).toThrow(/placeholder/);
   });
 
   it('the committed vercel.json agrees with the committed config', () => {
@@ -76,21 +95,54 @@ describe('deployment addresses', () => {
     });
   });
 
-  it('a production web build (VERCEL=1) refuses the placeholders', () => {
-    const vite = path.join(path.dirname(DEPLOYMENT_CONFIG_PATH), 'node_modules', 'vite', 'bin', 'vite.js');
+  it('a production web build (VERCEL=1) succeeds with the configured addresses', () => {
+    const frontend = path.dirname(DEPLOYMENT_CONFIG_PATH);
     const out = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-vercel-build-'));
     try {
-      const res = spawnSync(process.execPath, [vite, 'build', '--outDir', out, '--emptyOutDir'], {
-        cwd: path.dirname(DEPLOYMENT_CONFIG_PATH),
-        env: { ...process.env, VERCEL: '1' },
+      const res = spawnSync(process.execPath, [viteBin(frontend), 'build', '--outDir', out, '--emptyOutDir'], {
+        cwd: frontend,
+        env: buildEnv(),
+        encoding: 'utf8',
+        timeout: 120_000,
+      });
+      expect(res.status, `${res.stdout}${res.stderr}`).toBe(0);
+      expect(fs.existsSync(path.join(out, 'index.html'))).toBe(true);
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  }, 130_000);
+
+  it('a production web build (VERCEL=1) still refuses placeholder addresses (fail closed)', () => {
+    // A disposable copy of the build setup with placeholder addresses; the real
+    // deployment.config.json is never touched.
+    const frontend = path.dirname(DEPLOYMENT_CONFIG_PATH);
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-placeholder-build-'));
+    const out = path.join(work, 'out');
+    try {
+      for (const name of ['vite.config.js', 'package.json', 'vercel.json']) fs.copyFileSync(path.join(frontend, name), path.join(work, name));
+      fs.cpSync(path.join(frontend, 'scripts'), path.join(work, 'scripts'), { recursive: true });
+      fs.writeFileSync(path.join(work, 'deployment.config.json'), JSON.stringify(PLACEHOLDERS));
+      fs.symlinkSync(path.join(frontend, 'node_modules'), path.join(work, 'node_modules'), 'junction');
+      const res = spawnSync(process.execPath, [viteBin(work), 'build', '--outDir', out, '--emptyOutDir'], {
+        cwd: work,
+        env: buildEnv(),
         encoding: 'utf8',
         timeout: 120_000,
       });
       expect(res.status).not.toBe(0);
       expect(`${res.stdout}${res.stderr}`).toMatch(/placeholder/);
-      expect(fs.readdirSync(out)).toEqual([]);
+      expect(fs.existsSync(path.join(out, 'index.html'))).toBe(false);
     } finally {
-      fs.rmSync(out, { recursive: true, force: true });
+      // Remove the junction itself first; only if that worked is the copy deleted, so the
+      // shared node_modules can never be reached through it.
+      const link = path.join(work, 'node_modules');
+      let linkGone = true;
+      try {
+        if (fs.lstatSync(link, { throwIfNoEntry: false })) fs.unlinkSync(link);
+      } catch {
+        linkGone = false;
+      }
+      if (linkGone) fs.rmSync(work, { recursive: true, force: true });
     }
   }, 130_000);
 });

@@ -1,4 +1,4 @@
-import { AlertCircle, CheckCircle2, Copy, FolderTree, Info, Layers, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
+import { AlertCircle, Check, CheckCircle2, Copy, FolderTree, Info, Layers, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
 
 export function BrandMark({ size = 'md' }) {
   const box = size === 'lg' ? 'w-11 h-11 rounded-2xl' : 'w-9 h-9 rounded-xl';
@@ -119,6 +119,34 @@ export function Field({ id, label, optional = false, error, hint, children }) {
   );
 }
 
+/**
+ * Real-time input feedback (interaction 17): while the user types, a check pops in inside
+ * the field as soon as the value is acceptable, and a small amber marker shows it is not
+ * there yet. Uses the same validators as submit; the full error text still appears only on
+ * submit, so nobody is scolded mid-word. Screen readers hear "<label> looks valid" once.
+ */
+export function LiveStatus({ value, validate, label }) {
+  const text = (value || '').trim();
+  const state = !text ? 'idle' : validate(value) ? 'invalid' : 'valid';
+  return (
+    <>
+      <span
+        aria-hidden="true"
+        data-testid={`live-status-${label.toLowerCase().replace(/\s+/g, '-')}`}
+        data-state={state}
+        className={`tp-live-status pointer-events-none absolute right-3 top-1/2 -mt-2.5 w-5 h-5 rounded-full flex items-center justify-center ${
+          state === 'valid' ? 'bg-emerald-500 text-white' : 'bg-amber-400/25'
+        }`}
+      >
+        {state === 'valid' ? <Check size={12} strokeWidth={3} /> : <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />}
+      </span>
+      <span className="sr-only" aria-live="polite">
+        {state === 'valid' ? `${label} looks valid` : ''}
+      </span>
+    </>
+  );
+}
+
 export function PrimaryButton({ loading = false, loadingLabel, children, disabled, ...rest }) {
   return (
     <button
@@ -141,5 +169,15 @@ export function TextButton({ children, ...rest }) {
     >
       {children}
     </button>
+  );
+}
+
+/** Shown after a few seconds without an answer: the hosted server sleeps when idle. */
+export function ServerWarmupNotice() {
+  return (
+    <p className="text-xs text-[#5A5B63] text-center max-w-xs mx-auto leading-relaxed">
+      Starting the TaskPilot server. After a period of inactivity this can take up to a minute. Please keep this page
+      open.
+    </p>
   );
 }

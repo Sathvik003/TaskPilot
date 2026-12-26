@@ -1,13 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { setCsrfToken } from '../../services/authApi';
 import { checkSelection, uploadNameFor } from '../../services/cloudApi';
 import { optimizeCode } from '../../services/optimizerApi';
 import { AuthContext, isCloudRuntime } from '../../context/authStore';
-import { proposalsFrom } from './cloudHelpers';
 import { createFakeCloudServer } from './cloudTestServer';
-import CloudOrganizerView from './CloudOrganizerView';
 import CloudConverterView from './CloudConverterView';
 import CloudJobsView from './CloudJobsView';
 import { WorkspaceProvider } from '../../context/WorkspaceContext';
@@ -101,11 +99,6 @@ describe('cloud API helpers', () => {
     expect(uploadNameFor(file('b.txt'))).toBe('b.txt');
   });
 
-  it('proposes moves, duplicate copies and empty files without overlap', () => {
-    expect(proposalsFrom(ANALYSIS)).toEqual({ moves: ['photo.png'], duplicates: ['copy/a.txt'], empties: ['empty.txt'] });
-    expect(proposalsFrom(null)).toEqual({ moves: [], duplicates: [], empties: [] });
-  });
-
   it('sends the optimizer to the cloud service with the session in cloud mode', async () => {
     const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ optimized_code: 'x', original_code: 'x' }) }));
     vi.stubGlobal('fetch', fetchMock);
@@ -123,64 +116,6 @@ describe('cloud API helpers', () => {
   });
 });
 
-describe('CloudOrganizerView', () => {
-  it('uploads chosen files, shows the plan and exports the approved ZIP', async () => {
-    const user = userEvent.setup();
-    render(<CloudOrganizerView />);
-    await user.upload(screen.getByTestId('cloud-file-input'), [file('photo.png'), file('a.txt'), file('empty.txt', 0)]);
-
-    expect(await screen.findByText('photo.png')).toBeInTheDocument();
-    expect(server.state.uploads.map((u) => u.name)).toEqual(['photo.png', 'a.txt', 'empty.txt']);
-
-    await user.click(screen.getByRole('tab', { name: 'Duplicates' }));
-    expect(screen.getByText('copy/a.txt')).toBeInTheDocument();
-    await user.click(screen.getByRole('tab', { name: 'Empty Files' }));
-    expect(screen.getByText('empty.txt')).toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: /build organized zip/i }));
-    const link = await screen.findByRole('link', { name: /download organized zip/i });
-    expect(link.getAttribute('href')).toBe('/api/cloud/jobs/job-1/files/zip-1/download');
-    expect(server.state.exportBody).toEqual({
-      approved_moves: ['photo.png'],
-      approved_duplicates: ['copy/a.txt'],
-      approved_empty_files: ['empty.txt'],
-    });
-    expectOnlyCloudCalls();
-  });
-
-  it('lets the user leave a proposed action out of the ZIP', async () => {
-    const user = userEvent.setup();
-    render(<CloudOrganizerView defaultTab="duplicates" />);
-    await user.upload(screen.getByTestId('cloud-file-input'), [file('a.txt')]);
-    await user.click(await screen.findByRole('checkbox'));
-    await user.click(screen.getByRole('button', { name: /build organized zip/i }));
-    await screen.findByRole('link', { name: /download organized zip/i });
-    expect(server.state.exportBody.approved_duplicates).toEqual([]);
-  });
-
-  it('refuses an over-limit selection without creating a job', async () => {
-    server = createFakeCloudServer({
-      analysis: ANALYSIS,
-      limits: { max_file_bytes: 50, max_batch_bytes: 80, max_files_per_job: 10 },
-    });
-    vi.stubGlobal('fetch', vi.fn(server.fetchImpl));
-    const user = userEvent.setup();
-    render(<CloudOrganizerView />);
-    await waitFor(() => expect(server.calls.some((c) => c.url.endsWith('/limits'))).toBe(true));
-    await user.upload(screen.getByTestId('cloud-file-input'), [file('a.bin', 40), file('b.bin', 41)]);
-    expect(await screen.findByRole('alert')).toHaveTextContent(/at most/);
-    expect(server.calls.some((c) => c.method === 'POST')).toBe(false);
-  });
-
-  it('refuses two files with the same name from a flat selection', async () => {
-    const user = userEvent.setup();
-    render(<CloudOrganizerView />);
-    await user.upload(screen.getByTestId('cloud-file-input'), [file('same.txt'), file('same.txt')]);
-    expect(await screen.findByRole('alert')).toHaveTextContent(/both named/);
-    expect(server.state.uploads).toEqual([]);
-  });
-});
-
 describe('CloudConverterView', () => {
   it('uploads, picks a target, converts and offers the download', async () => {
     const user = userEvent.setup();
@@ -194,12 +129,21 @@ describe('CloudConverterView', () => {
     expectOnlyCloudCalls();
   });
 
-  it('deletes the job files on request', async () => {
+  it('deletes the job files only after a full press-and-hold', async () => {
     const user = userEvent.setup();
     render(<CloudConverterView />);
     await user.upload(screen.getByTestId('cloud-file-input'), [file('red.png', 10, 'image/png')]);
-    await user.click(await screen.findByRole('button', { name: /delete files now/i }));
-    await waitFor(() => expect(server.calls.some((c) => c.method === 'DELETE')).toBe(true));
+    const button = await screen.findByRole('button', { name: /delete files now/i });
+    // A plain click, or a hold released early, deletes nothing.
+    await user.click(button);
+    fireEvent.pointerDown(button, { pointerId: 1, button: 0, pointerType: 'mouse' });
+    await new Promise((r) => setTimeout(r, 300));
+    fireEvent.pointerUp(button, { pointerId: 1 });
+    await new Promise((r) => setTimeout(r, 1300));
+    expect(server.calls.some((c) => c.method === 'DELETE')).toBe(false);
+    // Holding for the full time deletes.
+    fireEvent.pointerDown(button, { pointerId: 1, button: 0, pointerType: 'mouse' });
+    await waitFor(() => expect(server.calls.some((c) => c.method === 'DELETE')).toBe(true), { timeout: 3000 });
     expect(await screen.findByTestId('cloud-file-picker')).toBeInTheDocument();
   });
 });

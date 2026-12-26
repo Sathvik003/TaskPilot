@@ -121,6 +121,15 @@ export async function authorizedFetch(
  * @returns {Promise<{ selected: boolean, folder_path: string | null, folder_name: string | null, message: string }>}
  */
 export async function openFolderPicker() {
+  // Desktop app: the OS folder dialog runs in Electron (the installed backend has no tkinter).
+  const desktopPick = typeof window !== 'undefined' ? window.electronAPI?.selectFolder : null;
+  if (typeof desktopPick === 'function') {
+    const folderPath = await desktopPick('organize');
+    if (!folderPath) return { selected: false, folder_path: null, folder_name: null, message: 'No folder selected.' };
+    const folderName = folderPath.split(/[\\/]/).filter(Boolean).pop() || folderPath;
+    return { selected: true, folder_path: folderPath, folder_name: folderName, message: 'Folder selected.' };
+  }
+
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 120000);
 

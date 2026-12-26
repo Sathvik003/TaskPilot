@@ -195,7 +195,11 @@ class CloudJobRepository:
         return [_normalize(r, _JOB_COLUMNS) for r in rows]
 
     def count_active_jobs(self, *, user_id: str) -> int:
-        row = self._one("SELECT COUNT(*) AS n FROM cloud_jobs WHERE user_id = ? AND purged_at IS NULL", (user_id,))
+        """Jobs still in progress (uploading, analyzing, awaiting review, exporting,
+        converting). Finished jobs keep their files until they expire (and stay bounded by
+        the storage and daily upload quotas) but no longer block new work."""
+        row = self._one("SELECT COUNT(*) AS n FROM cloud_jobs WHERE user_id = ? AND purged_at IS NULL "
+                        "AND status NOT IN ('COMPLETED', 'PARTIAL', 'FAILED')", (user_id,))
         return int(row["n"]) if row else 0
 
     def update_job(self, *, job_id: str, user_id: str, now: datetime, expect_status: Optional[Sequence[str]] = None,
@@ -250,12 +254,16 @@ class CloudJobRepository:
         return self._one("SELECT 1 AS x FROM cloud_files WHERE job_id = ? AND user_id = ? AND role = ? AND rel_path = ?",
                          (job_id, user_id, role, rel_path)) is not None
 
-    def delete_files(self, *, job_id: str, user_id: str, role: Optional[str] = None) -> int:
+    def delete_files(self, *, job_id: str, user_id: str, role: Optional[str] = None,
+                     rel_path: Optional[str] = None) -> int:
         sql = "DELETE FROM cloud_files WHERE job_id = ? AND user_id = ?"
         params: Tuple[Any, ...] = (job_id, user_id)
         if role:
             sql += " AND role = ?"
             params += (role,)
+        if rel_path is not None:
+            sql += " AND rel_path = ?"
+            params += (rel_path,)
         return self._exec(sql, params)
 
     # ── quotas (Phase 4) ──

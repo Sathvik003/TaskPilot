@@ -36,6 +36,28 @@ class VerifiedGoogleClaims:
     avatar_url: Optional[str]
 
 
+# Tolerance for small clock differences between this server and Google when checking the
+# ID token's iat/exp/nbf. Signature, issuer, audience, nonce and expiry are all still
+# enforced; a token is accepted at most this many seconds outside its validity window.
+ID_TOKEN_CLOCK_SKEW_SECONDS = 10
+
+
+def _id_token_failure_reason(exc: BaseException) -> str:
+    """Maps a google-auth verification error to a short, token-free reason code."""
+    text = str(exc).lower()
+    if "too early" in text:
+        return "token_used_too_early"
+    if "expired" in text:
+        return "token_expired"
+    if "audience" in text:
+        return "wrong_audience"
+    if "signature" in text or "certificate" in text:
+        return "bad_signature"
+    if "segment" in text or "decode" in text:
+        return "malformed_token"
+    return type(exc).__name__
+
+
 class GoogleOAuthError(ValueError):
     """Raised when Google OAuth state, code exchange, or ID token verification fails."""
 
@@ -148,9 +170,12 @@ class DefaultGoogleOIDCVerifier:
                 raw_id_token,
                 req,
                 audience=self._settings.google_client_id,
+                clock_skew_in_seconds=ID_TOKEN_CLOCK_SKEW_SECONDS,
             )
         except Exception as exc:
-            raise GoogleOAuthError(f"Invalid Google ID token: {exc}") from exc
+            # Fixed message + reason code only: the library's own message can quote parts
+            # of the token, and this text reaches logs and (desktop) error responses.
+            raise GoogleOAuthError(f"Invalid Google ID token ({_id_token_failure_reason(exc)}).") from None
 
         iss = claims.get("iss")
         if iss not in ALLOWED_GOOGLE_ISSUERS:

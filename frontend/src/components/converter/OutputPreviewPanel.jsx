@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import { renderAsync } from 'docx-preview';
 import {
   ChevronLeft,
   ChevronRight,
@@ -110,7 +109,11 @@ export default function OutputPreviewPanel({
         if (docxStyleRef.current) {
           docxStyleRef.current.innerHTML = '';
         }
-        return renderAsync(buffer, docxHostRef.current, docxStyleRef.current || undefined, {
+        // docx-preview (and its jszip) is loaded only when a Word preview is opened, so it
+        // stays out of the app's initial bundle.
+        return import('docx-preview').then(({ renderAsync }) => {
+          if (!active || !docxHostRef.current) return null;
+          return renderAsync(buffer, docxHostRef.current, docxStyleRef.current || undefined, {
           className: 'tp-docx-sheet',
           inWrapper: true,
           hideWrapperOnPrint: true,
@@ -123,6 +126,7 @@ export default function OutputPreviewPanel({
           renderFootnotes: true,
           renderEndnotes: true,
           useBase64URL: true,
+          });
         });
       })
       .then(() => {

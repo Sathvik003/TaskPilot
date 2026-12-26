@@ -41,20 +41,3 @@ export function uploadDetail(progress) {
   const { index, count, sentBytes, totalBytes } = progress;
   return `${Math.min(index + 1, count)} of ${count} files · ${formatBytes(sentBytes)} of ${formatBytes(totalBytes)}`;
 }
-
-/** Paths the analysis proposes for each action (the server re-checks every approval). */
-export function proposalsFrom(analysis) {
-  const dupGroups = analysis?.duplicates?.groups || [];
-  const duplicates = [];
-  for (const g of dupGroups) {
-    for (const f of g.files || []) {
-      if (!f.is_suggested_retained && f.path !== g.suggested_retained_path) duplicates.push(f.path);
-    }
-  }
-  const empties = (analysis?.empty_items?.empty_files || []).map((e) => e.path);
-  const taken = new Set([...duplicates, ...empties]);
-  const moves = (analysis?.organization_plan?.entries || [])
-    .filter((e) => e.proposed_action === 'MOVE' && !taken.has(e.original_path))
-    .map((e) => e.original_path);
-  return { moves, duplicates, empties };
-}

@@ -1,29 +1,10 @@
-import {
-  LayoutDashboard,
-  FolderTree,
-  RefreshCw,
-  Copy,
-  FolderMinus,
-  History,
-  ShieldAlert,
-  User,
-  Settings,
-  Layers,
-  HardDrive,
-} from 'lucide-react';
+import { Layers, HardDrive } from 'lucide-react';
 import { useWorkspace } from '../context/workspaceStore';
+import { useOptionalCloudOrganizer } from './cloud/organizer/cloudOrganizerStore';
+import TabIndicator from './motion/TabIndicator';
+import { NAV_ITEMS } from './navItems';
 
-const NAV_ITEMS = [
-  { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-  { id: 'file-organizer', label: 'File Organizer', icon: FolderTree },
-  { id: 'file-converter', label: 'File Converter', icon: RefreshCw },
-  { id: 'duplicate-review', label: 'Duplicate Review', icon: Copy },
-  { id: 'empty-section', label: 'Empty Section', icon: FolderMinus },
-  { id: 'scan-history', label: 'Scan History', icon: History },
-  { id: 'quarantine-recovery', label: 'Quarantine / Recovery', icon: ShieldAlert },
-  { id: 'profile', label: 'Profile', icon: User },
-  { id: 'settings', label: 'Settings', icon: Settings },
-];
+
 
 export default function Sidebar() {
   const {
@@ -36,11 +17,18 @@ export default function Sidebar() {
     converterPaths,
   } = useWorkspace();
 
-  const dupCount = scanResult?.duplicates?.total_duplicate_groups || 0;
-  const emptyTotal =
-    (scanResult?.empty_items?.total_empty_files || 0) +
-    (scanResult?.empty_items?.total_empty_folders || 0);
-  const moveCount = scanResult?.organization_plan?.move_count || 0;
+  // Web: the counts come from the uploaded batch (null on the desktop).
+  const cloud = useOptionalCloudOrganizer();
+  const cloudBatch = cloud?.analysis ? cloud : null;
+
+  const dupCount = cloudBatch
+    ? cloudBatch.counts.duplicateGroups
+    : scanResult?.duplicates?.total_duplicate_groups || 0;
+  const emptyTotal = cloudBatch
+    ? cloudBatch.counts.emptyFiles + cloudBatch.counts.emptyFolders
+    : (scanResult?.empty_items?.total_empty_files || 0) +
+      (scanResult?.empty_items?.total_empty_folders || 0);
+  const moveCount = cloudBatch ? cloudBatch.counts.moves : scanResult?.organization_plan?.move_count || 0;
 
   return (
     <aside
@@ -74,7 +62,9 @@ export default function Sidebar() {
         <p className="px-3 mb-2 text-[10px] font-semibold uppercase tracking-[0.08em] text-[#85858D]">
           Workspace
         </p>
-        <ul className="space-y-1">
+        <div className="relative">
+        <TabIndicator activeKey={activeNav} className="tp-indicator-soft" vertical />
+        <ul className="space-y-1 relative z-[1]">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const isActive = activeNav === item.id;
@@ -107,9 +97,10 @@ export default function Sidebar() {
                       navigateToSection(item.id);
                     }
                   }}
-                  className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13px] font-medium transition-all duration-150 cursor-pointer ${
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13px] font-medium transition-colors duration-150 cursor-pointer ${
                     isActive
-                      ? 'bg-[#7770E8]/10 text-[#191A1D] shadow-[inset_0_0_0_1px_rgba(119,112,232,0.18)]'
+                      ? 'text-[#191A1D]'
                       : 'text-[#5A5B63] hover:text-[#191A1D] hover:bg-[#191A1D]/[0.035]'
                   }`}
                 >
@@ -135,6 +126,7 @@ export default function Sidebar() {
             );
           })}
         </ul>
+        </div>
       </nav>
 
       {/* ── Active Root Status Footer ──────────────────────────── */}
@@ -147,16 +139,33 @@ export default function Sidebar() {
             <HardDrive size={13} />
           </div>
           <div className="min-w-0 flex-1">
-            <p className="text-[11px] font-semibold text-[#191A1D] truncate">
-              {scanResult?.folder_name || (selectedFolder ? selectedFolder.split(/[/\\]/).pop() : 'No Folder Active')}
-            </p>
-            <p className="text-[10px] text-[#85858D] truncate font-mono">
-              {scanning
-                ? 'Scanning files...'
-                : scanResult
-                ? `${scanResult.summary.total_files.toLocaleString()} files indexed`
-                : 'Ready to scan'}
-            </p>
+            {cloud ? (
+              <>
+                <p className="text-[11px] font-semibold text-[#191A1D] truncate" data-testid="sidebar-cloud-batch">
+                  {cloud.job ? cloud.meta?.rootName || 'Uploaded batch' : 'No batch uploaded'}
+                </p>
+                <p className="text-[10px] text-[#85858D] truncate font-mono">
+                  {cloud.analysis
+                    ? `${(cloud.analysis.summary?.total_files || 0).toLocaleString()} files uploaded`
+                    : cloud.job
+                    ? 'Processing...'
+                    : 'Upload files to begin'}
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="text-[11px] font-semibold text-[#191A1D] truncate">
+                  {scanResult?.folder_name || (selectedFolder ? selectedFolder.split(/[/\\]/).pop() : 'No Folder Active')}
+                </p>
+                <p className="text-[10px] text-[#85858D] truncate font-mono">
+                  {scanning
+                    ? 'Scanning files...'
+                    : scanResult
+                    ? `${scanResult.summary.total_files.toLocaleString()} files indexed`
+                    : 'Ready to scan'}
+                </p>
+              </>
+            )}
           </div>
         </div>
       </div>

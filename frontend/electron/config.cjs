@@ -102,11 +102,12 @@ function parseDesktopAuthMode(raw) {
  * build; no environment variable can change the renderer URL, the API origin, the backend
  * executable or the port:
  *   renderer  app://taskpilot (built files from the app package, see appProtocol.cjs)
- *   backend   <resources>\backend\taskpilot-backend\taskpilot-backend.exe (PyInstaller)
+ *   backend   <resources>/backend/taskpilot-backend/taskpilot-backend[.exe] (PyInstaller)
  *   port      8000 on 127.0.0.1
  *   API       the production API origin baked in at build time (from
  *             frontend/deployment.config.json), verify-only; it is also the token issuer
- *   data      %LOCALAPPDATA%\TaskPilot\data (history, conversions, backups), outside the
+ *   data      <local data base>/TaskPilot/data (see localDataBase: %LOCALAPPDATA% on Windows,
+ *             ~/Library/Application Support on macOS, ~/.local/share on Linux), outside the
  *             install folder, so updates and uninstall never touch it.
  *
  * Build profile (baked into the app package at build time, never read from the
@@ -117,6 +118,41 @@ function parseDesktopAuthMode(raw) {
  */
 const PACKAGED_BACKEND_DIRNAME = 'taskpilot-backend';
 const PACKAGED_BACKEND_EXE = 'taskpilot-backend.exe';
+const SUPPORTED_PLATFORMS = new Set(['win32', 'darwin', 'linux']);
+
+function checkPlatform(platform) {
+  if (!SUPPORTED_PLATFORMS.has(platform)) throw new Error(`TaskPilot does not support this operating system (${platform}).`);
+  return platform;
+}
+
+/** Name of the PyInstaller backend executable for this operating system. */
+function packagedBackendExecutable(platform = process.platform) {
+  return checkPlatform(platform) === 'win32' ? PACKAGED_BACKEND_EXE : 'taskpilot-backend';
+}
+
+/** The development backend's interpreter inside backend/venv for this operating system. */
+function venvPython(backendDir, platform = process.platform) {
+  return platform === 'win32'
+    ? path.join(backendDir, 'venv', 'Scripts', 'python.exe')
+    : path.join(backendDir, 'venv', 'bin', 'python');
+}
+
+/**
+ * Per-user folder for TaskPilot's local data (history, conversion records, backups, key
+ * cache), from the operating system's own folders, never from TASKPILOT_* variables:
+ *   Windows  %LOCALAPPDATA% (the Local sibling of Roaming AppData)
+ *   macOS    ~/Library/Application Support
+ *   Linux    $XDG_DATA_HOME (when absolute) or ~/.local/share
+ * <base>/TaskPilot/data is always outside the installed program, so updates and uninstall
+ * never touch it.
+ */
+function localDataBase(platform, { appData, home, env = {} }) {
+  checkPlatform(platform);
+  if (platform === 'win32') return path.win32.join(path.win32.dirname(appData), 'Local');
+  if (platform === 'darwin') return appData;
+  const xdg = String(env.XDG_DATA_HOME || '').trim();
+  return xdg && path.posix.isAbsolute(xdg) ? xdg : path.posix.join(home, '.local', 'share');
+}
 const BUILD_PROFILES = new Set(['production', 'test']);
 
 function parseBuildInfo(raw) {
@@ -140,7 +176,7 @@ function parseBuildInfo(raw) {
   return Object.freeze({ profile, apiOrigin: url.origin, tokenIssuer: TOKEN_ISSUER });
 }
 
-function resolvePackagedConfig(env, { electronDir, resourcesPath, localAppData, buildInfo }) {
+function resolvePackagedConfig(env, { electronDir, resourcesPath, localAppData, buildInfo, platform }) {
   if (!resourcesPath || !path.isAbsolute(resourcesPath)) throw new Error('The installed app has no resources folder.');
   const build = parseBuildInfo(buildInfo);
   let testRoot = null;
@@ -160,6 +196,7 @@ function resolvePackagedConfig(env, { electronDir, resourcesPath, localAppData, 
   return Object.freeze({
     profile: 'production',
     buildProfile: build.profile,
+    platform,
     packaged: true,
     desktopAuthMode: 'verify_only',
     tokenIssuer: build.tokenIssuer,
@@ -169,7 +206,7 @@ function resolvePackagedConfig(env, { electronDir, resourcesPath, localAppData, 
     distDir: path.join(frontendDir, 'dist'),
     backendDir,
     backendKind: 'frozen',
-    backendExecutable: path.join(backendDir, PACKAGED_BACKEND_EXE),
+    backendExecutable: path.join(backendDir, packagedBackendExecutable(platform)),
     python: null,
     runnerScript: null,
     preloadScript: path.join(electronDir, 'preload.cjs'),
@@ -188,12 +225,13 @@ function resolvePackagedConfig(env, { electronDir, resourcesPath, localAppData, 
 
 function resolveDesktopConfig(
   env = process.env,
-  { electronDir = __dirname, packaged = false, resourcesPath = null, localAppData = null, buildInfo = null } = {},
+  { electronDir = __dirname, packaged = false, resourcesPath = null, localAppData = null, buildInfo = null, platform = process.platform } = {},
 ) {
-  if (packaged === true) return resolvePackagedConfig(env, { electronDir, resourcesPath, localAppData, buildInfo });
+  checkPlatform(platform);
+  if (packaged === true) return resolvePackagedConfig(env, { electronDir, resourcesPath, localAppData, buildInfo, platform });
   const frontendDir = path.resolve(electronDir, '..');
   const backendDir = path.resolve(env.TASKPILOT_BACKEND_DIR || path.join(frontendDir, '..', 'backend'));
-  const python = path.resolve(env.TASKPILOT_PYTHON || path.join(backendDir, 'venv', 'Scripts', 'python.exe'));
+  const python = path.resolve(env.TASKPILOT_PYTHON || venvPython(backendDir, platform));
   const port = parsePort(env.TASKPILOT_BACKEND_PORT, DEFAULT_BACKEND_PORT);
   const rendererUrl = parseRendererUrl(env.TASKPILOT_RENDERER_URL || DEFAULT_RENDERER_URL);
   const backendOrigin = `http://${BACKEND_HOST}:${port}`;
@@ -207,6 +245,7 @@ function resolveDesktopConfig(
   return Object.freeze({
     profile: 'development',
     buildProfile: 'development',
+    platform,
     packaged: false,
     desktopAuthMode,
     tokenIssuer: TOKEN_ISSUER,
@@ -240,6 +279,10 @@ module.exports = {
   DEFAULT_BACKEND_PORT,
   DEFAULT_RENDERER_URL,
   PACKAGED_BACKEND_EXE,
+  SUPPORTED_PLATFORMS,
+  localDataBase,
+  packagedBackendExecutable,
+  venvPython,
   parseBuildInfo,
   parseProductionApiOrigin,
   TOKEN_ISSUER,

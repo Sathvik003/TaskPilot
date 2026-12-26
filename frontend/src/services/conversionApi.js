@@ -30,6 +30,14 @@ export async function selectConversionFiles() {
 }
 
 export async function selectConversionDestination() {
+  // Desktop app: the OS folder dialog runs in Electron (the installed backend has no tkinter).
+  const desktopPick = typeof window !== 'undefined' ? window.electronAPI?.selectFolder : null;
+  if (typeof desktopPick === 'function') {
+    const folderPath = await desktopPick('destination');
+    return folderPath
+      ? { selected: true, destination_path: folderPath, message: 'Destination selected.' }
+      : { selected: false, destination_path: null, message: 'No folder selected.' };
+  }
   const res = await fetch(`${API_BASE_URL}/conversion/select-destination`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

@@ -43,7 +43,29 @@ const PACKAGED_ENV_ALLOWLIST = Object.freeze([
   'OneDrive', 'OneDriveConsumer', 'OneDriveCommercial',
 ]);
 
-function packagedBaseEnv(baseEnv) {
+/** macOS and Linux equivalent: the user's home, locale and temporary folder only. */
+const PACKAGED_POSIX_ENV_ALLOWLIST = Object.freeze([
+  'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE',
+  'XDG_RUNTIME_DIR', 'XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME',
+]);
+// Fixed search path for helper programs the converter may use (LibreOffice, Tesseract);
+// never the user's PATH.
+const PACKAGED_POSIX_PATH = '/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:/snap/bin';
+
+/**
+ * The desktop backend is always the local one: local SQLite databases and this computer's
+ * files. Applied last to every backend Electron starts (development and installed), so no
+ * inherited variable and no backend/.env (python-dotenv never overrides a variable that is
+ * already set) can switch it to the cloud service or a remote database.
+ */
+const DESKTOP_PINNED_ENV = Object.freeze({
+  TASKPILOT_RUNTIME_MODE: 'desktop',
+  DATABASE_URL: '',
+  TASKPILOT_DB_MIGRATIONS: 'auto',
+});
+
+function packagedBaseEnv(baseEnv, platform = process.platform) {
+  if (platform !== 'win32') return packagedPosixBaseEnv(baseEnv);
   const wanted = new Map(PACKAGED_ENV_ALLOWLIST.map((k) => [k.toUpperCase(), k]));
   const env = {};
   for (const [key, value] of Object.entries(baseEnv || {})) {
@@ -55,13 +77,23 @@ function packagedBaseEnv(baseEnv) {
   return env;
 }
 
+function packagedPosixBaseEnv(baseEnv) {
+  const env = {};
+  for (const key of PACKAGED_POSIX_ENV_ALLOWLIST) {
+    const value = baseEnv ? baseEnv[key] : undefined;
+    if (typeof value === 'string' && value) env[key] = value;
+  }
+  env.PATH = PACKAGED_POSIX_PATH;
+  return env;
+}
+
 function createBackendSpec(config, baseEnv = process.env) {
   return config.backendKind === 'frozen' ? createFrozenBackendSpec(config, baseEnv) : createPythonBackendSpec(config, baseEnv);
 }
 
 function createFrozenBackendSpec(config, baseEnv = process.env) {
   if (!config.dataDir) throw new Error('The installed backend needs a data folder.');
-  const env = packagedBaseEnv(baseEnv);
+  const env = packagedBaseEnv(baseEnv, config.platform || process.platform);
   if (config.localAppData) env.LOCALAPPDATA = config.localAppData; // test builds: below the test folder
   return {
     // Frozen interpreter: no command-line options, no script argument (the runner is built in).
@@ -85,7 +117,9 @@ function createFrozenBackendSpec(config, baseEnv = process.env) {
       TASKPILOT_CONVERSION_DB_PATH: path.join(config.dataDir, 'taskpilot_conversions.db'),
       TASKPILOT_LOCAL_BACKUP_DIR: path.join(config.dataDir, 'backups'),
       ...desktopAuthEnv(config),
+      ...DESKTOP_PINNED_ENV,
     },
+    missingCode: 'BACKEND_MISSING',
   };
 }
 
@@ -106,7 +140,9 @@ function createPythonBackendSpec(config, baseEnv = process.env) {
       // Phase 4: how the local backend checks the signed-in user, from the desktop config
       // only (also set after the inherited environment).
       ...desktopAuthEnv(config),
+      ...DESKTOP_PINNED_ENV,
     },
+    missingCode: 'PYTHON_NOT_FOUND',
   };
 }
 
@@ -220,13 +256,21 @@ class BackendSupervisor extends EventEmitter {
   async start() {
     if (this.mode !== 'stopped') throw new Error(`Backend is already ${this.mode}.`);
     const { command, args, cwd, env } = this.spec;
+    const installed = this.spec.missingCode === 'BACKEND_MISSING';
     if (!fs.existsSync(cwd)) {
-      throw new BackendError('BACKEND_DIR_NOT_FOUND', `The TaskPilot backend folder was not found: ${cwd}`);
+      throw new BackendError(
+        installed ? 'BACKEND_MISSING' : 'BACKEND_DIR_NOT_FOUND',
+        installed
+          ? `This TaskPilot installation is incomplete: its backend folder is missing (${cwd}). Reinstall TaskPilot.`
+          : `The TaskPilot backend folder was not found: ${cwd}`,
+      );
     }
     if (!fs.existsSync(command)) {
       throw new BackendError(
-        'PYTHON_NOT_FOUND',
-        `The backend Python environment was not found: ${command}. Create it in backend\\venv first.`,
+        installed ? 'BACKEND_MISSING' : 'PYTHON_NOT_FOUND',
+        installed
+          ? `This TaskPilot installation is incomplete: the backend program is missing (${command}). Reinstall TaskPilot.`
+          : `The backend Python environment was not found: ${command}. Create backend/venv first (see backend/requirements.txt).`,
       );
     }
     const port = await this.checkPort();
@@ -250,6 +294,9 @@ class BackendSupervisor extends EventEmitter {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       shell: false,
+      // macOS/Linux: its own process group, so an emergency stop also ends any helper it
+      // started (for example LibreOffice) and nothing else. Windows uses taskkill /T.
+      detached: process.platform !== 'win32',
     });
     this.child = child;
     this.attachOutput(child);
@@ -475,10 +522,16 @@ function defaultKillTree(pid) {
     if (process.platform === 'win32') {
       childProcess.execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => resolve(true));
     } else {
+      // The backend leads its own process group (spawned detached): end that group. If it is
+      // not a group leader, -pid names no group and only the process itself is ended.
       try {
-        process.kill(pid, 'SIGKILL');
+        process.kill(-pid, 'SIGKILL');
       } catch {
-        /* already gone */
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          /* already gone */
+        }
       }
       resolve(true);
     }
@@ -486,7 +539,10 @@ function defaultKillTree(pid) {
 }
 
 module.exports = {
+  DESKTOP_PINNED_ENV,
   PACKAGED_ENV_ALLOWLIST,
+  PACKAGED_POSIX_ENV_ALLOWLIST,
+  PACKAGED_POSIX_PATH,
   createBackendSpec,
   createFrozenBackendSpec,
   packagedBaseEnv,

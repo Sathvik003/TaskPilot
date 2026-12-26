@@ -53,7 +53,39 @@ _SINGLE_THREAD_ENV = (
 
 
 class SandboxError(Exception):
-    """The conversion did not produce a usable output (message is safe to log)."""
+    """The conversion did not produce a usable output (message is safe to log).
+
+    kind:        failure category (convert_child.KIND_*: timeout, memory, too_large,
+                 protected, unsupported, failed) used to pick the user's message;
+    error_class: the child's exception class name, for logs only;
+    returncode:  the child's exit status (negative: killed by that signal), for logs only.
+    """
+
+    def __init__(self, message: str, *, kind: str = "failed", error_class: Optional[str] = None,
+                 returncode: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.error_class = error_class
+        self.returncode = returncode
+
+
+def _kind_for_exit(returncode: Optional[int]) -> str:
+    """Category of a child that ended without writing a result. On Linux a negative code
+    is the signal that killed it: SIGKILL is the kernel's out-of-memory killer (our own
+    timeout kill is reported separately), SIGXCPU the CPU-time limit, SIGXFSZ the
+    largest-output limit, SIGSEGV/SIGABRT/SIGBUS usually a failed allocation under the
+    address-space limit."""
+    if returncode is None or returncode >= 0 or os.name != "posix":
+        return "failed"
+    sig = -returncode
+    if sig == getattr(signal, "SIGXCPU", -1):
+        return "timeout"
+    if sig == getattr(signal, "SIGXFSZ", -1):
+        return "too_large"
+    if sig in (getattr(signal, "SIGKILL", -1), getattr(signal, "SIGSEGV", -1),
+               getattr(signal, "SIGABRT", -1), getattr(signal, "SIGBUS", -1)):
+        return "memory"
+    return "failed"
 
 
 def _int_env(name: str, default: int) -> int:
@@ -135,7 +167,9 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 
 
 def run_conversion(request: Dict[str, Any], *, work_dir: Path, limits: Optional[SandboxLimits] = None) -> Dict[str, Any]:
-    """Runs one conversion request in a child process; returns {"output": path, "warnings": [...]}.
+    """Runs one conversion request in a child process; returns
+    {"output": first_path, "outputs": [every path, in page order], "warnings": [...],
+     "quality": PDF -> DOCX quality report or None}.
 
     request: {"op": "item", "source": path, "source_format": "PNG", "target": "JPG",
               "mode": None, "out_dir": path, "reserved": [...]}
@@ -169,20 +203,30 @@ def run_conversion(request: Dict[str, Any], *, work_dir: Path, limits: Optional[
     except subprocess.TimeoutExpired:
         _kill_tree(proc)
         proc.wait(timeout=30)
-        raise SandboxError("conversion timed out") from None
+        result_path.unlink(missing_ok=True)
+        raise SandboxError("conversion timed out", kind="timeout", returncode=proc.returncode) from None
     finally:
         request_path.unlink(missing_ok=True)
 
     try:
         result = json.loads(result_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        raise SandboxError(f"conversion process ended without a result (exit {proc.returncode})") from None
+        raise SandboxError(f"conversion process ended without a result (exit {proc.returncode})",
+                           kind=_kind_for_exit(proc.returncode), returncode=proc.returncode) from None
     finally:
         result_path.unlink(missing_ok=True)
     if not result.get("ok"):
-        raise SandboxError(f"conversion failed ({result.get('error', 'error')})")
+        error_class = str(result.get("error") or "error")[:80]
+        kind = result.get("kind") if result.get("kind") in _KINDS else "failed"
+        raise SandboxError(f"conversion failed ({error_class})", kind=kind, error_class=error_class,
+                           returncode=proc.returncode)
     output = result.get("output")
     if not isinstance(output, str) or not output:
-        raise SandboxError("conversion returned no output")
+        raise SandboxError("conversion returned no output", returncode=proc.returncode)
+    outputs = [p for p in result.get("outputs") or [] if isinstance(p, str) and p] or [output]
     warnings: List[str] = [w for w in result.get("warnings", []) if isinstance(w, str)]
-    return {"output": output, "warnings": warnings}
+    quality = result.get("quality") if isinstance(result.get("quality"), dict) else None
+    return {"output": output, "outputs": outputs, "warnings": warnings, "quality": quality}
+
+
+_KINDS = ("timeout", "memory", "too_large", "protected", "unsupported", "failed")

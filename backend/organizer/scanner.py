@@ -90,7 +90,50 @@ def get_forbidden_system_paths() -> Set[str]:
     except Exception:
         pass
 
+    if os.name != "nt":
+        forbidden |= get_posix_forbidden_paths()
+
     return forbidden
+
+
+# macOS and Linux system locations (the counterpart of C:\Windows, Program Files and
+# ProgramData). External drives below /Volumes, /media and /mnt stay selectable.
+POSIX_SYSTEM_DIRS = (
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/opt", "/proc",
+    "/root", "/run", "/sbin", "/snap", "/srv", "/sys", "/usr", "/var", "/tmp", "/private",
+    "/cores", "/System", "/Library", "/Applications", "/nix", "/lost+found",
+)
+# Per-user application data and settings (the counterpart of AppData).
+POSIX_HOME_DIRS = ("Library", "Applications", "snap")
+
+
+def get_posix_forbidden_paths(home: Optional[Path] = None) -> Set[str]:
+    forbidden = set()
+    for raw in POSIX_SYSTEM_DIRS:
+        p = Path(raw)
+        forbidden.add(raw.lower())
+        try:
+            forbidden.add(str(p.resolve()).lower())  # /var -> /private/var on macOS
+        except Exception:
+            pass
+    try:
+        home = (home or Path.home()).resolve()
+    except Exception:
+        return forbidden
+    for name in POSIX_HOME_DIRS:
+        forbidden.add(str(home / name).lower())
+    return forbidden
+
+
+def is_posix_hidden_home_dir(resolved: Path, home: Optional[Path] = None) -> bool:
+    """True for anything inside a hidden folder of the home folder (~/.config, ~/.ssh,
+    ~/.local, ~/.cache, ...): where macOS and Linux keep settings, keys and app data."""
+    try:
+        home = (home or Path.home()).resolve()
+        rel = resolved.relative_to(home)
+    except Exception:
+        return False
+    return bool(rel.parts) and rel.parts[0].startswith(".")
 
 
 def validate_folder_path(path_str: str) -> Path:
@@ -198,14 +241,29 @@ def validate_folder_path(path_str: str) -> Path:
 
     is_temp_subdir = bool(system_temp and resolved_lower.startswith(system_temp + os.sep.lower()))
 
+    if os.name != "nt" and is_posix_hidden_home_dir(resolved):
+        raise ValueError(
+            "Scanning hidden settings folders in your home folder (such as .config or .ssh) is not permitted. "
+            "Please choose a personal folder such as Downloads, Documents, or Desktop."
+        )
+
     forbidden = get_forbidden_system_paths()
     for sys_dir in forbidden:
         # If inside a temp subdirectory, do not block simply because temp is hosted under AppData\Local\Temp
         if is_temp_subdir and ("appdata" in sys_dir or "local" in sys_dir):
             continue
+        # macOS/Linux: the temporary folder itself lives below /tmp, /var or /private; its
+        # isolated sub-folders stay usable, as on Windows.
+        if os.name != "nt" and is_temp_subdir and (system_temp == sys_dir or system_temp.startswith(sys_dir + "/")):
+            continue
         if resolved_lower == sys_dir or resolved_lower.startswith(sys_dir + os.sep.lower()):
+            what = (
+                "Windows system or protected program directories (including AppData)"
+                if os.name == "nt"
+                else "system, application or library folders"
+            )
             raise ValueError(
-                "Scanning Windows system or protected program directories (including AppData) is not permitted. "
+                f"Scanning {what} is not permitted. "
                 "Please choose a personal folder such as Downloads, Documents, or Desktop."
             )
 

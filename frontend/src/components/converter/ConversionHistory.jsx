@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { formatShortDate } from '../../utils/workspaceHelpers';
 import OutputPreviewPanel from './OutputPreviewPanel';
+import { SkeletonSwap } from '../motion/Presence';
 import { useSaveAsAction } from './useSaveAsAction';
 
 function getBasename(pathStr) {
@@ -119,12 +120,9 @@ export default function ConversionHistory({
             </div>
           )}
 
-          {loading && history.length === 0 ? (
-            <div className="p-8 flex items-center justify-center gap-2 text-xs text-[#85858D]">
-              <RefreshCw size={14} className="animate-spin text-[#7770E8]" />
-              <span>Loading conversion history...</span>
-            </div>
-          ) : history.length === 0 ? (
+          {/* Skeleton rows hold the space while the first load runs, then the list fades in. */}
+          <SkeletonSwap loading={loading && history.length === 0} rows={3} rowHeight={56} label="Loading conversion history...">
+          {history.length === 0 ? (
             <div className="p-8 text-center text-xs text-[#85858D]">
               No file conversions recorded yet. Converted outputs appear here cleanly once created and validated.
             </div>
@@ -235,6 +233,7 @@ export default function ConversionHistory({
           })}
         </div>
           )}
+          </SkeletonSwap>
         </>
       )}
     </div>

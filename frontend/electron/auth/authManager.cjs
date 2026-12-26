@@ -17,6 +17,8 @@
  * - 401/403 from the server: credentials are cleared immediately (revoked, expired or a
  *   replayed refresh token).
  * - Genuine network failure only (CloudNetworkError): offline grace per offlinePolicy.cjs.
+ *   A temporary 503 from the API itself (CloudServiceUnavailableError) is handled the
+ *   same way - never a sign-out - but its message is shown instead of "can't reach".
  *   Other server errors never grant offline access.
  * - The offline lease is never extended offline; a backwards clock jump pauses offline
  *   access until the next successful online refresh.
@@ -25,7 +27,7 @@
 const os = require('node:os');
 const { createPkcePair, createState } = require('./pkce.cjs');
 const { startLoopbackCallback } = require('./loopbackServer.cjs');
-const { CloudHttpError, CloudNetworkError } = require('./cloudClient.cjs');
+const { CloudHttpError, CloudNetworkError, CloudServiceUnavailableError } = require('./cloudClient.cjs');
 const { ISSUER, decodeJwtPayload, sanitizeJwks, verifyJwt } = require('./jwtVerify.cjs');
 const { LEASE_AUDIENCE, LEASE_TOKEN_USE, detectClockRollback, evaluateOfflineGrace } = require('./offlinePolicy.cjs');
 
@@ -66,16 +68,19 @@ const MESSAGES = Object.freeze({
   memoryOnly:
     "This computer doesn't offer secure storage for your sign-in, so TaskPilot keeps it in memory only. You'll need to sign in again after restarting TaskPilot.",
   badResponse: 'The TaskPilot sign-in service returned an unexpected response. Please try again.',
+  serviceUnavailable: 'The TaskPilot sign-in service is temporarily unavailable. Please try again in a few minutes.',
+  timedOut: 'The TaskPilot sign-in service took too long to respond. Please try again.',
 });
 
 /** An error whose message is safe to show to the user (never contains secrets). */
 class AuthUserError extends Error {
-  constructor(message, { status = 0, retryAfterSeconds = null, isNetworkError = false } = {}) {
+  constructor(message, { status = 0, retryAfterSeconds = null, isNetworkError = false, code = null } = {}) {
     super(message);
     this.name = 'AuthUserError';
     this.status = status;
     this.retryAfterSeconds = retryAfterSeconds;
     this.isNetworkError = isNetworkError;
+    this.code = code;
   }
 }
 
@@ -88,7 +93,14 @@ function pick(obj, fields) {
 
 function toUserError(err, fallbackNetworkMessage = MESSAGES.unreachable) {
   if (err instanceof AuthUserError) return err;
-  if (err instanceof CloudNetworkError) return new AuthUserError(fallbackNetworkMessage, { isNetworkError: true });
+  if (err instanceof CloudServiceUnavailableError) {
+    // The API answered: show its own message (already checked for secrets), not "can't reach".
+    return new AuthUserError(err.serverMessage || MESSAGES.serviceUnavailable, { status: 503, code: err.code });
+  }
+  if (err instanceof CloudNetworkError) {
+    const message = err.kind === 'timeout' && fallbackNetworkMessage === MESSAGES.unreachable ? MESSAGES.timedOut : fallbackNetworkMessage;
+    return new AuthUserError(message, { isNetworkError: true });
+  }
   if (err instanceof CloudHttpError) {
     return new AuthUserError(err.message, { status: err.status, retryAfterSeconds: err.retryAfterSeconds });
   }
@@ -140,6 +152,7 @@ class AuthManager {
   #refreshTimer = null;
   #retryTimer = null;
   #retryDelayMs = RETRY_BASE_MS;
+  #offlineReason = MESSAGES.unreachable; // shown when offline grace is not possible
   #clockTimer = null;
   #lastSeenPersistedMs = 0;
   #persistence = 'memory_only';
@@ -301,7 +314,7 @@ class AuthManager {
       return false;
     }
     if (err instanceof CloudNetworkError) {
-      this.#enterOffline();
+      this.#enterOffline(err);
       return false;
     }
     // The server answered with some other error: never a reason for offline grace.
@@ -317,7 +330,9 @@ class AuthManager {
     return false;
   }
 
-  #enterOffline() {
+  #enterOffline(err) {
+    this.#offlineReason =
+      err instanceof CloudServiceUnavailableError ? err.serverMessage || MESSAGES.serviceUnavailable : MESSAGES.unreachable;
     this.#access = null;
     this.#scheduleRetry();
     this.#evaluateOffline();
@@ -342,7 +357,7 @@ class AuthManager {
       state: 'unavailable',
       mode: null,
       offline: null,
-      unavailableReason: ev.reason === 'no_lease' ? MESSAGES.unreachable : ev.message,
+      unavailableReason: ev.reason === 'no_lease' ? this.#offlineReason : ev.message,
     });
   }
 

@@ -16,6 +16,7 @@ import csv
 import html
 import json
 import os
+import sys
 import re
 import shutil
 import sqlite3
@@ -100,6 +101,14 @@ def _find_libreoffice_binary() -> Optional[str]:
         ):
             if os.path.isfile(win_path):
                 return win_path
+    elif sys.platform == "darwin":
+        # The macOS app bundle does not put soffice on PATH.
+        for mac_path in (
+            "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+            os.path.expanduser("~/Applications/LibreOffice.app/Contents/MacOS/soffice"),
+        ):
+            if os.path.isfile(mac_path):
+                return mac_path
     return None
 
 
@@ -114,6 +123,10 @@ def _find_tesseract_binary() -> Optional[str]:
         ):
             if os.path.isfile(win_path):
                 return win_path
+    elif sys.platform == "darwin":
+        for mac_path in ("/opt/homebrew/bin/tesseract", "/usr/local/bin/tesseract"):
+            if os.path.isfile(mac_path):
+                return mac_path
     return None
 
 
@@ -133,6 +146,40 @@ def _detect_libraries() -> Dict[str, bool]:
         except Exception:
             libs[key] = False
     return libs
+
+
+_LIBRARY_MODULES = (
+    ("pillow", "PIL"),
+    ("pymupdf", "pymupdf"),
+    ("pdf2docx", "pdf2docx"),
+    ("python_docx", "docx"),
+    ("openpyxl", "openpyxl"),
+    ("python_pptx", "pptx"),
+)
+_LIBRARY_PRESENCE: Optional[Dict[str, bool]] = None
+
+
+def _library_presence() -> Dict[str, bool]:
+    """Which conversion libraries are installed, found WITHOUT importing them.
+
+    File inspection only needs to know what is installed. Importing every library to find
+    out (as _detect_libraries does) loads pdf2docx, and with it OpenCV and NumPy, into the
+    calling process on every inspection: on the 512 MB cloud instance that is the API
+    process itself. Each file's own parser is imported only when that file is inspected.
+    Cached for the life of the process (installed packages do not change while it runs).
+    """
+    global _LIBRARY_PRESENCE
+    if _LIBRARY_PRESENCE is None:
+        import importlib.util
+
+        found: Dict[str, bool] = {}
+        for key, mod_name in _LIBRARY_MODULES:
+            try:
+                found[key] = importlib.util.find_spec(mod_name) is not None
+            except (ImportError, ValueError):
+                found[key] = False
+        _LIBRARY_PRESENCE = found
+    return dict(_LIBRARY_PRESENCE)
 
 
 def get_conversion_capabilities(desktop_override: Optional[str] = None) -> ConversionCapabilitiesResponse:
@@ -627,7 +674,7 @@ def _categorize_and_validate_content(resolved_path: str) -> Tuple[str, str, str,
     """
     ext = os.path.splitext(resolved_path)[1].lower()
     src_fmt = ext.lstrip(".").upper() or "FILE"
-    libs = _detect_libraries()
+    libs = _library_presence()
     has_soffice = bool(_find_libreoffice_binary())
 
     if ext in RASTER_IMAGE_EXTS:
@@ -1392,6 +1439,18 @@ def _get_installed_windows_fonts() -> Set[str]:
                     pass
         except Exception:
             pass
+    else:
+        # macOS / Linux: fontconfig, else the font folders (see pdf_docx_quality).
+        try:
+            from .pdf_docx_quality import _font_dir_names, _fontconfig_names
+
+            for name in (_fontconfig_names() or _font_dir_names()):
+                clean = name.strip().lower()
+                if clean:
+                    fonts.add(clean)
+                    fonts.add(re.sub(r"\s+(?:bold|italic|regular|medium|light|semibold|extrabold|black|narrow|condensed)+$", "", clean).strip())
+        except Exception:
+            pass
     _INSTALLED_FONTS_CACHE = fonts
     return fonts
 
@@ -1401,6 +1460,14 @@ def _clean_pdf_font_family(raw_font_name: str) -> str:
     # Strip PostScript style suffix (e.g. Roboto-Bold -> Roboto, Calibri-Regular -> Calibri)
     cleaned = re.sub(
         r"[-,](?:Regular|Bold|Italic|Oblique|BoldItalic|BoldOblique|Medium|Light|SemiBold|ExtraBold|Black|Book|Roman|PSMT|MT)+$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip()
+    # "ArialMT", "TimesNewRomanPSMT", "Arial-BoldMT": the Monotype suffix without a separator.
+    cleaned = re.sub(r"(?<=[a-z])(?:PSMT|PS|MT)$", "", cleaned).strip()
+    cleaned = re.sub(
+        r"[-,](?:Regular|Bold|Italic|Oblique|BoldItalic|BoldOblique|Medium|Light|SemiBold|ExtraBold|Black|Book|Roman)+$",
         "",
         cleaned,
         flags=re.IGNORECASE,
@@ -1437,7 +1504,7 @@ def _resolve_pdf_font_name(raw_font_name: str, installed_fonts: Set[str]) -> Tup
 
     if installed_fonts:
         return family, (
-            f"PDF font '{family}' is not installed on Windows and cannot be embedded in DOCX; Word may substitute an available system font."
+            f"PDF font '{family}' is not installed on this computer and cannot be embedded in DOCX; Word may substitute an available system font."
         )
     return family, None
 
@@ -1638,22 +1705,207 @@ def _embed_pdf_pages_visually_into_docx(src_path: str, temp_docx_path: str) -> i
                     pass
 
 
+def _pdf_font_map(src_path: str) -> Dict[str, str]:
+    """PDF font names (with and without subset prefix) -> the Word family the layout engine uses."""
+    import pymupdf as fitz
+
+    from .pdf_docx_layout import pdf_font_family
+
+    font_map: Dict[str, str] = {}
+    doc = fitz.open(src_path)
+    try:
+        for page in doc:
+            for entry in page.get_fonts(full=True):
+                raw = str(entry[3] or "").strip()
+                if raw:
+                    family = pdf_font_family(raw)[0]
+                    if family:
+                        font_map[raw] = family
+                        font_map[re.sub(r"^[A-Z]{6}\+", "", raw)] = family
+    finally:
+        doc.close()
+    return font_map
+
+
+def _ocr_pdf_to_docx(src_path: str, temp_docx: str, dest_dir: str) -> None:
+    """Scanned PDF with Tesseract available: OCR text layer, then pdf2docx. (Not exercised by
+    the test suites on machines without Tesseract.)"""
+    import pymupdf as fitz
+
+    ocr_pdf_tmp = make_temp_output_path(dest_dir, ".pdf")
+    try:
+        doc = fitz.open(src_path)
+        try:
+            ocr_doc = fitz.open()
+            try:
+                for idx in range(doc.page_count):
+                    pg = doc.load_page(idx)
+                    tp = pg.get_textpage_ocr(language="eng", dpi=200, full=True)
+                    new_pg = ocr_doc.new_page(width=pg.rect.width, height=pg.rect.height)
+                    for block in tp.extractBLOCKS():
+                        x0, y0, _, _, text_blk, _, _ = block
+                        txt = (text_blk or "").strip()
+                        if txt:
+                            new_pg.insert_text((x0, max(12, y0 + 10)), txt, fontsize=10.5)
+                ocr_doc.save(ocr_pdf_tmp)
+            finally:
+                ocr_doc.close()
+        finally:
+            doc.close()
+        from .pdf_docx_layout import build_pdf2docx_docx
+
+        build_pdf2docx_docx(ocr_pdf_tmp, temp_docx)
+    finally:
+        if os.path.exists(ocr_pdf_tmp):
+            try:
+                os.remove(ocr_pdf_tmp)
+            except OSError:
+                pass
+
+
+def _build_editable_pdf_docx(src_path: str, temp_docx: str, dest_dir: str) -> Dict[str, Any]:
+    """Writes the editable DOCX for `src_path` to `temp_docx`.
+
+    The strategy comes from the PDF's structure (pdf_docx_layout.analyze_pdf/choose_strategy);
+    every candidate output is graded against the PDF (pdf_docx_quality.assess_docx). When the
+    first engine's grade is below "good" the other engine is tried and the better result kept.
+    Returns {"warnings", "quality", "exact_layout"} where exact_layout asks for the
+    image-based companion copy."""
+    import docx
+    import pymupdf as fitz
+
+    from . import pdf_docx_quality as quality
+    from .pdf_docx_layout import analyze_pdf, build_layout_docx, build_pdf2docx_docx, choose_strategy
+
+    doc = fitz.open(src_path)
+    try:
+        analysis = analyze_pdf(doc)
+    finally:
+        doc.close()
+    strategy, reasons = choose_strategy(analysis)
+    summary = analysis.summary()
+    warnings: List[str] = []
+    has_ocr = bool(_find_tesseract_binary())
+
+    if strategy == "scanned":
+        if has_ocr:
+            _ocr_pdf_to_docx(src_path, temp_docx, dest_dir)
+            docx.Document(temp_docx)
+            report = quality.assess_docx(src_path, temp_docx, engine="ocr", strategy=strategy, analysis=analysis)
+            warnings.append("The PDF pages are scanned images; text was recognized with OCR and may contain recognition errors.")
+        else:
+            _embed_pdf_pages_visually_into_docx(src_path, temp_docx)
+            report = quality.assess_docx(src_path, temp_docx, engine="page_images", strategy=strategy,
+                                         analysis=analysis, image_based=True)
+            warnings.append(
+                "The PDF contains scanned page images and no text. OCR (Tesseract) is not installed, so the pages "
+                "were placed in the document as images: the layout matches, but the text is not editable."
+            )
+        report["strategy_reasons"] = reasons
+        return {"warnings": warnings, "quality": report, "exact_layout": False}
+
+    engines = ["layout", "pdf2docx"] if strategy == "layout" else ["pdf2docx", "layout"]
+    font_map: Optional[Dict[str, str]] = None
+    candidates: List[Tuple[Dict[str, Any], str]] = []
+    errors: List[str] = []
+    try:
+        for engine in engines:
+            out = make_temp_output_path(dest_dir, ".docx")
+            try:
+                if engine == "layout":
+                    info = build_layout_docx(src_path, out, analysis)
+                    estimated = info.get("estimated_pages")
+                else:
+                    build_pdf2docx_docx(src_path, out)
+                    if font_map is None:
+                        font_map = _pdf_font_map(src_path)
+                    _normalize_docx_fonts_safely(out, font_map)  # its notices are replaced by the font check
+                    estimated = None
+                docx.Document(out)
+                report = quality.assess_docx(src_path, out, engine=engine, strategy=strategy,
+                                             analysis=analysis, estimated_pages=estimated)
+                candidates.append((report, out))
+            except Exception as exc:  # noqa: BLE001 - one engine failing falls back to the other
+                errors.append(f"{engine}: {exc.__class__.__name__}")
+                if os.path.exists(out):
+                    try:
+                        os.remove(out)
+                    except OSError:
+                        pass
+                continue
+            if report.get("grade") in ("high", "good"):
+                break
+        if not candidates:
+            raise RuntimeError("The PDF could not be converted to an editable Word document (" + ", ".join(errors) + ").")
+        best_report, best_path = candidates[0]
+        for report, path in candidates[1:]:
+            if quality.better(report, best_report) is report and report is not best_report:
+                best_report, best_path = report, path
+        os.replace(best_path, temp_docx)
+    finally:
+        for _report, path in candidates:
+            if path != temp_docx and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+    best_report["strategy_reasons"] = reasons
+    best_report["engines_tried"] = [r.get("engine") for r, _p in candidates]
+    grade = best_report.get("grade")
+    warnings.append(f"Quality check: {best_report.get('label')}. {best_report.get('summary')}")
+    for detail in best_report.get("warnings", []):
+        warnings.append(f"Quality check: {detail}")
+    for family in best_report.get("missing_fonts", []):
+        warnings.append(
+            f"Font '{family}' is used by the document but is not installed on this computer; "
+            "Word will show a substitute font, so line breaks may differ."
+        )
+    if summary.get("scanned_pages"):
+        pages = ", ".join(str(n) for n in summary["scanned_pages"][:5]) + ("..." if len(summary["scanned_pages"]) > 5 else "")
+        warnings.append(
+            f"Page(s) {pages} contain only scanned images; they were kept as pictures and their text is not editable"
+            + ("." if has_ocr else " (OCR is not installed).")
+        )
+    if summary.get("ocr_layer_pages"):
+        warnings.append("Text was taken from the PDF's existing OCR text layer, which may contain recognition errors.")
+    if summary.get("graphics") and best_report.get("engine") == "layout":
+        warnings.append("Vector drawings and images are placed as pictures; they are not editable shapes.")
+    return {"warnings": warnings, "quality": best_report, "exact_layout": grade not in ("high", "good")}
+
+
+def _image_based_quality(src_path: str) -> Dict[str, Any]:
+    from .pdf_docx_quality import GRADE_LABELS
+
+    import pymupdf as fitz
+
+    doc = fitz.open(src_path)
+    try:
+        pages = doc.page_count
+    finally:
+        doc.close()
+    return {"grade": "image_based", "label": GRADE_LABELS["image_based"], "score": None, "engine": "page_images",
+            "strategy": "preserve_appearance", "pdf_pages": pages, "estimated_docx_pages": pages, "checks": {},
+            "warnings": [], "summary": "Pages were placed as images: the layout looks like the PDF, but the text is not editable."}
+
+
 def _convert_pdf_to_docx_with_mode(
     src_path: str,
     dest_dir: str,
     stem: str,
     reserved: Set[str],
     conversion_mode: str = "editable",
+    report_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[str]]:
-    import docx
-    import pymupdf as fitz
-
+    """Returns (docx path, notices). `report_out`, when given, receives "quality" (the
+    pdf_docx_quality report) and "extra_outputs" (companion files such as the exact-layout copy)."""
     mode = (conversion_mode or "editable").strip().lower()
     if mode not in ("editable", "preserve_appearance"):
         mode = "editable"
 
     temp_path = make_temp_output_path(dest_dir, ".docx")
     warnings: List[str] = []
+    extra_outputs: List[Dict[str, str]] = []
     try:
         if mode == "preserve_appearance":
             _embed_pdf_pages_visually_into_docx(src_path, temp_path)
@@ -1661,70 +1913,39 @@ def _convert_pdf_to_docx_with_mode(
                 "Preserve Original Appearance mode embedded high-resolution visual pages matching exact PDF dimensions. Individual text cannot be edited directly."
             )
             final_path = finalize_temp_output_no_overwrite(temp_path, dest_dir, stem, ".docx", reserved)
+            if report_out is not None:
+                report_out["quality"] = _image_based_quality(src_path)
+                report_out["extra_outputs"] = extra_outputs
             return final_path, warnings
 
-        # Mode: Editable Word Document
-        profile = _inspect_pdf_document_profile(src_path)
-        warnings.extend(profile.get("warnings", []))
-        has_ocr = bool(_find_tesseract_binary())
-
-        if profile.get("is_fully_scanned"):
-            if has_ocr:
-                # Reconstruct searchable OCR PDF cleanly, then pass to pdf2docx
-                ocr_pdf_tmp = make_temp_output_path(dest_dir, ".pdf")
-                try:
-                    doc = fitz.open(src_path)
-                    try:
-                        ocr_doc = fitz.open()
-                        try:
-                            for idx in range(doc.page_count):
-                                pg = doc.load_page(idx)
-                                tp = pg.get_textpage_ocr(language="eng", dpi=200, full=True)
-                                new_pg = ocr_doc.new_page(width=pg.rect.width, height=pg.rect.height)
-                                for block in tp.extractBLOCKS():
-                                    x0, y0, _, _, text_blk, _, _ = block
-                                    txt = (text_blk or "").strip()
-                                    if txt:
-                                        new_pg.insert_text((x0, max(12, y0 + 10)), txt, fontsize=10.5)
-                            ocr_doc.save(ocr_pdf_tmp)
-                        finally:
-                            ocr_doc.close()
-                    finally:
-                        doc.close()
-
-                    from pdf2docx import Converter
-
-                    cv = Converter(ocr_pdf_tmp)
-                    try:
-                        cv.convert(temp_path)
-                    finally:
-                        cv.close()
-                finally:
-                    if os.path.exists(ocr_pdf_tmp):
-                        try:
-                            os.remove(ocr_pdf_tmp)
-                        except OSError:
-                            pass
-            else:
-                _embed_pdf_pages_visually_into_docx(src_path, temp_path)
-                final_path = finalize_temp_output_no_overwrite(temp_path, dest_dir, stem, ".docx", reserved)
-                return final_path, warnings
-        else:
-            from pdf2docx import Converter
-
-            cv = Converter(src_path)
-            try:
-                cv.convert(temp_path)
-            finally:
-                cv.close()
-
-            extra_font_warnings = _normalize_docx_fonts_safely(temp_path, profile.get("font_map", {}))
-            for ew in extra_font_warnings:
-                if ew not in warnings:
-                    warnings.append(ew)
-
-        docx.Document(temp_path)
+        result = _build_editable_pdf_docx(src_path, temp_path, dest_dir)
+        warnings.extend(result["warnings"])
         final_path = finalize_temp_output_no_overwrite(temp_path, dest_dir, stem, ".docx", reserved)
+
+        if result["exact_layout"]:
+            exact_tmp = make_temp_output_path(dest_dir, ".docx")
+            try:
+                _embed_pdf_pages_visually_into_docx(src_path, exact_tmp)
+                exact_path = finalize_temp_output_no_overwrite(exact_tmp, dest_dir, f"{stem} (exact layout)", ".docx", reserved)
+                extra_outputs.append({"path": exact_path, "kind": "exact_layout",
+                                      "label": "Exact layout copy (image-based, not editable)"})
+                warnings.append(
+                    f"The editable document may differ from the PDF, so an exact-layout copy was also saved as "
+                    f"'{os.path.basename(exact_path)}'. That copy shows each page as an image: it looks like the PDF, "
+                    "but its text cannot be edited."
+                )
+            except Exception as exc:  # noqa: BLE001 - the editable document is still delivered
+                warnings.append(f"The exact-layout copy could not be created ({exc.__class__.__name__}).")
+            finally:
+                if os.path.exists(exact_tmp):
+                    try:
+                        os.remove(exact_tmp)
+                    except OSError:
+                        pass
+
+        if report_out is not None:
+            report_out["quality"] = result["quality"]
+            report_out["extra_outputs"] = extra_outputs
         return final_path, warnings
     finally:
         if os.path.exists(temp_path):
@@ -1741,7 +1962,12 @@ def _convert_pdf_single(
     reserved: Set[str],
     conversion_mode: Optional[str] = None,
     warnings_out: Optional[List[str]] = None,
+    outputs_out: Optional[List[str]] = None,
+    report_out: Optional[Dict[str, Any]] = None,
 ) -> str:
+    """Returns the (first) output path. A multi-page PDF converted to images produces one
+    file per page; when `outputs_out` is given, every finished file is appended to it.
+    PDF -> DOCX fills `report_out` with the quality report and companion outputs."""
     import pymupdf as fitz
 
     stem = Path(src_path).stem
@@ -1771,15 +1997,22 @@ def _convert_pdf_single(
         if target_format == "DOCX":
             if not doc.is_closed:
                 doc.close()
+            report: Dict[str, Any] = {}
             final_docx, conv_warnings = _convert_pdf_to_docx_with_mode(
                 src_path=src_path,
                 dest_dir=dest_dir,
                 stem=stem,
                 reserved=reserved,
                 conversion_mode=conversion_mode or "editable",
+                report_out=report,
             )
             if warnings_out is not None and conv_warnings:
                 warnings_out.extend(conv_warnings)
+            if outputs_out is not None:
+                outputs_out.append(final_docx)
+                outputs_out.extend(e["path"] for e in report.get("extra_outputs", []))
+            if report_out is not None:
+                report_out.update(report)
             return final_docx
 
         if target_format in ("PNG", "JPG", "WEBP"):
@@ -1804,6 +2037,8 @@ def _convert_pdf_single(
                     final_page_path = finalize_temp_output_no_overwrite(
                         temp_path, dest_dir, page_stem, ext, reserved
                     )
+                    if outputs_out is not None:
+                        outputs_out.append(final_page_path)
                     if first_final is None:
                         first_final = final_page_path
                 finally:
@@ -1889,7 +2124,11 @@ def _convert_single_item(
     target_format: str,
     dest_dir: str,
     reserved: Set[str],
+    outputs_out: Optional[List[str]] = None,
 ) -> str:
+    """Returns the (first) output path. PDF -> images and PPTX -> PNG produce one file per
+    page/slide; when `outputs_out` is given, those files are appended to it (single-file
+    conversions leave it untouched: the returned path is the only output)."""
     ext = os.path.splitext(src_path)[1].lower()
     stem = Path(src_path).stem
     has_soffice = bool(_find_libreoffice_binary())
@@ -1898,7 +2137,7 @@ def _convert_single_item(
         return _convert_image_single(src_path, target_format, dest_dir, reserved)
 
     if ext in PDF_EXTS:
-        return _convert_pdf_single(src_path, target_format, dest_dir, reserved)
+        return _convert_pdf_single(src_path, target_format, dest_dir, reserved, outputs_out=outputs_out)
 
     if ext in WORD_EXTS:
         import docx
@@ -2112,6 +2351,8 @@ def _convert_single_item(
                             final_png = finalize_temp_output_no_overwrite(
                                 tmp_png, dest_dir, slide_stem, ".png", reserved
                             )
+                            if outputs_out is not None:
+                                outputs_out.append(final_png)
                             if first_png is None:
                                 first_png = final_png
                         finally:
@@ -2892,6 +3133,7 @@ def start_conversion_job(
                         # Revalidate source right before processing
                         valid_src = validate_conversion_source_file(item["original_path"])
                         item_warnings: List[str] = []
+                        item_report: Dict[str, Any] = {}
                         if item["source_format"] == "PDF" and norm_target == "DOCX":
                             out_path = _convert_pdf_single(
                                 valid_src,
@@ -2900,6 +3142,7 @@ def start_conversion_job(
                                 reserved,
                                 conversion_mode=job_state.get("conversion_mode") or "editable",
                                 warnings_out=item_warnings,
+                                report_out=item_report,
                             )
                         else:
                             out_path = _convert_single_item(
@@ -2919,6 +3162,12 @@ def start_conversion_job(
                             item["output_path"] = out_path
                             item["output_size_bytes"] = out_size
                             item["warnings"] = item_warnings
+                            if item_report.get("quality"):
+                                item["quality"] = item_report["quality"]
+                            item["extra_outputs"] = [
+                                {"path": e["path"], "kind": e["kind"], "label": e["label"]}
+                                for e in item_report.get("extra_outputs", [])
+                            ]
                             for w in item_warnings:
                                 if w not in job_state["warnings"]:
                                     job_state["warnings"].append(w)
@@ -3104,6 +3353,14 @@ def owned_output_locations(owner: OwnerScope, db_path: Optional[str] = None) -> 
         if d:
             folders.add(d)
 
+    def add_item(it: Any) -> None:
+        if not isinstance(it, dict):
+            return
+        add(it.get("output_path"), None)
+        for extra in it.get("extra_outputs") or []:  # e.g. the PDF -> DOCX exact-layout copy
+            if isinstance(extra, dict):
+                add(extra.get("path"), None)
+
     clause, params = owner.sql("user_id")
     conn = _get_conv_db(db_path)
     try:
@@ -3115,7 +3372,7 @@ def owned_output_locations(owner: OwnerScope, db_path: Optional[str] = None) -> 
             add(None, r["destination_dir"])
             try:
                 for it in json.loads(r["items_json"] or "[]"):
-                    add(it.get("output_path"), None)
+                    add_item(it)
             except (ValueError, AttributeError):
                 pass
     finally:
@@ -3126,7 +3383,7 @@ def owned_output_locations(owner: OwnerScope, db_path: Optional[str] = None) -> 
                 continue
             add(None, job.get("destination_dir"))
             for it in job.get("items") or []:
-                add(it.get("output_path") if isinstance(it, dict) else None, None)
+                add_item(it)
     return files, folders
 
 

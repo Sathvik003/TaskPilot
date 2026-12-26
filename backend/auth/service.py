@@ -37,7 +37,7 @@ from .crypto import (
     verify_pkce_s256,
 )
 from .db import AuthRepository, DuplicateAccountError
-from .email_service import EmailProvider
+from .email_service import EmailDeliveryError, EmailProvider
 from .google_oidc import (
     GoogleOIDCVerifier,
     GoogleOAuthError,
@@ -227,6 +227,32 @@ class AuthService:
     # Email OTP Registration & Passwordless Login
     # ------------------------------------------------------------------
 
+    def _deliver_otp_email(
+        self,
+        send: Callable[[], None],
+        *,
+        email_norm: str,
+        ip_address: Optional[str],
+        now: datetime,
+        purpose: str,
+        user_id: Optional[str],
+    ) -> None:
+        """Runs one OTP-flow email send. On failure: counts it in the separate failed-delivery
+        buckets, audits it (no address, no code) and re-raises; nothing else has changed yet."""
+        try:
+            send()
+        except EmailDeliveryError as err:
+            self.rate_limiter.record_failed_delivery(email_normalized=email_norm, ip_address=ip_address, now=now)
+            self.repo.log_audit_event(
+                user_id=user_id,
+                event_type="otp_delivery_failed",
+                platform="auth",
+                ip_address=ip_address,
+                metadata={"purpose": purpose, "permanent": bool(err.permanent)},
+                now=now,
+            )
+            raise
+
     def start_registration(
         self,
         *,
@@ -251,15 +277,19 @@ class AuthService:
         now = self._now()
         email_clean = email.strip()
         email_norm = email_clean.lower()
-        self.rate_limiter.check_and_record_otp_request(
-            email_normalized=email_norm,
-            ip_address=ip_address,
-            now=now,
-        )
+        self.rate_limiter.check_otp_request(email_normalized=email_norm, ip_address=ip_address, now=now)
 
-        # Anti-enumeration: do not reveal if account already exists
+        # Anti-enumeration: do not reveal if account already exists. The address still gets
+        # exactly one email (a notice instead of a code), so success, failure and timing
+        # depend only on the address, never on whether an account exists.
         existing = self.repo.get_user_by_email(email_norm)
         if existing is not None:
+            self._deliver_otp_email(
+                lambda: self.email_provider.send_account_notice_email(to_email=email_clean, kind="register_existing"),
+                email_norm=email_norm, ip_address=ip_address, now=now, purpose="register",
+                user_id=str(existing["id"]),
+            )
+            self.rate_limiter.record_otp_request(email_normalized=email_norm, ip_address=ip_address, now=now)
             self.repo.log_audit_event(
                 user_id=str(existing["id"]),
                 event_type="register_existing_email_suppressed",
@@ -276,6 +306,19 @@ class AuthService:
         otp_digest = hash_otp(self.settings.otp_pepper, challenge_id, salt, otp_code)
         expires_at = now + timedelta(seconds=self.settings.otp_ttl_seconds)
 
+        # Send first. Only after the provider accepted the email is the challenge stored
+        # (which retires older codes) and the request counted: a failed send leaves the
+        # user's previous code valid and does not use up their allowance.
+        self._deliver_otp_email(
+            lambda: self.email_provider.send_otp_email(
+                to_email=email_clean,
+                full_name=full_name.strip(),
+                otp_code=otp_code,
+                purpose="register",
+                ttl_minutes=max(1, self.settings.otp_ttl_seconds // 60),
+            ),
+            email_norm=email_norm, ip_address=ip_address, now=now, purpose="register", user_id=None,
+        )
         self.repo.create_otp_challenge(
             challenge_id=challenge_id,
             email_normalized=email_norm,
@@ -294,13 +337,7 @@ class AuthService:
             request_ip=ip_address,
             now=now,
         )
-        self.email_provider.send_otp_email(
-            to_email=email_clean,
-            full_name=full_name.strip(),
-            otp_code=otp_code,
-            purpose="register",
-            ttl_minutes=max(1, self.settings.otp_ttl_seconds // 60),
-        )
+        self.rate_limiter.record_otp_request(email_normalized=email_norm, ip_address=ip_address, now=now)
         self.repo.log_audit_event(
             user_id=None,
             event_type="otp_requested",
@@ -315,14 +352,17 @@ class AuthService:
         now = self._now()
         email_clean = email.strip()
         email_norm = email_clean.lower()
-        self.rate_limiter.check_and_record_otp_request(
-            email_normalized=email_norm,
-            ip_address=ip_address,
-            now=now,
-        )
+        self.rate_limiter.check_otp_request(email_normalized=email_norm, ip_address=ip_address, now=now)
 
         user = self.repo.get_user_by_email(email_norm)
         if user is None or user.get("status") != "active":
+            # Anti-enumeration: one email to the address either way (see start_registration).
+            self._deliver_otp_email(
+                lambda: self.email_provider.send_account_notice_email(to_email=email_clean, kind="login_unknown"),
+                email_norm=email_norm, ip_address=ip_address, now=now, purpose="login",
+                user_id=str(user["id"]) if user else None,
+            )
+            self.rate_limiter.record_otp_request(email_normalized=email_norm, ip_address=ip_address, now=now)
             self.repo.log_audit_event(
                 user_id=None,
                 event_type="otp_login_unknown_or_inactive",
@@ -339,6 +379,16 @@ class AuthService:
         otp_digest = hash_otp(self.settings.otp_pepper, challenge_id, salt, otp_code)
         expires_at = now + timedelta(seconds=self.settings.otp_ttl_seconds)
 
+        self._deliver_otp_email(
+            lambda: self.email_provider.send_otp_email(
+                to_email=str(user["email"]),
+                full_name=str(user["full_name"]),
+                otp_code=otp_code,
+                purpose="login",
+                ttl_minutes=max(1, self.settings.otp_ttl_seconds // 60),
+            ),
+            email_norm=email_norm, ip_address=ip_address, now=now, purpose="login", user_id=str(user["id"]),
+        )
         self.repo.create_otp_challenge(
             challenge_id=challenge_id,
             email_normalized=email_norm,
@@ -351,13 +401,7 @@ class AuthService:
             request_ip=ip_address,
             now=now,
         )
-        self.email_provider.send_otp_email(
-            to_email=str(user["email"]),
-            full_name=str(user["full_name"]),
-            otp_code=otp_code,
-            purpose="login",
-            ttl_minutes=max(1, self.settings.otp_ttl_seconds // 60),
-        )
+        self.rate_limiter.record_otp_request(email_normalized=email_norm, ip_address=ip_address, now=now)
         self.repo.log_audit_event(
             user_id=str(user["id"]),
             event_type="otp_requested",

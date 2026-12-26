@@ -24,7 +24,10 @@ import os
 import re
 import threading
 import uuid
+import time
 import zipfile
+from collections import OrderedDict
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Set
@@ -40,6 +43,134 @@ CONVERTER = "converter"
 KINDS = (ORGANIZER, CONVERTER)
 
 TERMINAL_GONE = ("EXPIRED", "DELETED")
+
+# What the user is told when one file fails, by failure category (cloud/convert_child.py).
+# Never the exception text: it can quote server paths or file contents.
+CONVERSION_ERROR_MESSAGES = {
+    "timeout": "This file took too long to convert. Try a smaller file, or split it into parts.",
+    "memory": "This file needs more memory than the converter has. Try a smaller or simpler file.",
+    "too_large": "The converted file would be too large. Try a smaller file.",
+    "protected": "This file is password-protected. Remove the password and try again.",
+    "unsupported": "This file can't be converted to the chosen format.",
+    "failed": "This file could not be converted. It may be damaged or use features the converter doesn't support.",
+}
+# Inspection results kept per job (by the exact set of uploaded files), so choosing a
+# format and starting the conversion do not parse every file again.
+_INSPECTION_CACHE_SIZE = 32
+_ABS_PATH = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|/(?:tmp|var|home|app|opt|usr|root|srv|mnt|proc|etc)/)\S*")
+
+
+# Organizer exports. "all" is the original combined export (every uploaded file, approved
+# ones moved); the others belong to one page each and hold only that page's approvals.
+EXPORT_SCOPES = {
+    "all": ("moves", "duplicates", "empty_files", "empty_folders"),
+    "organize": ("moves",),
+    "duplicates": ("duplicates",),
+    "empty": ("empty_files", "empty_folders"),
+}
+EXPORT_SCOPE_LABELS = {
+    "all": "organizer approvals",
+    "organize": "approved organization moves",
+    "duplicates": "selected duplicate copies",
+    "empty": "selected empty files and folders",
+}
+EXPORT_ZIP_NAMES = {
+    "all": "TaskPilot-organized.zip",
+    "organize": "TaskPilot-organized.zip",
+    "duplicates": "TaskPilot-duplicates.zip",
+    "empty": "TaskPilot-empty-items.zip",
+}
+EXPORT_LABELS = {  # (while building, when ready)
+    "all": ("Building organized ZIP...", "Organized ZIP is ready to download."),
+    "organize": ("Building organized ZIP...", "Organized ZIP is ready to download."),
+    "duplicates": ("Building duplicates ZIP...", "Duplicates ZIP is ready to download."),
+    "empty": ("Building empty items ZIP...", "Empty items ZIP is ready to download."),
+}
+EXPORT_MANIFEST_NAME = "TaskPilot-export-manifest.csv"
+# Abuse bounds for folders a browser reports (not a limit on files).
+MAX_FOLDERS_PER_REQUEST = 5000
+MAX_FOLDERS_PER_JOB = 20000
+
+
+class ExportPlan:
+    """Approved files (rel_path -> ZIP path, with the action) and empty folders."""
+
+    def __init__(self, scope: str) -> None:
+        self.scope = scope
+        self.files: Dict[str, str] = {}
+        self.actions: Dict[str, str] = {}
+        self.notes: Dict[str, str] = {}
+        self.folders: Dict[str, str] = {}
+
+    def add(self, rel: str, arc: str, action: str, note: Optional[str] = None) -> None:
+        self.files[rel] = arc
+        self.actions[rel] = action
+        if note:
+            self.notes[rel] = note
+
+    # Backward compatibility: the plan used to be a plain {rel_path: zip_path} mapping.
+    def __getitem__(self, rel: str) -> str:
+        return self.files[rel]
+
+    def __contains__(self, rel: object) -> bool:
+        return rel in self.files
+
+    def __len__(self) -> int:
+        return len(self.files)
+
+    def values(self):
+        return self.files.values()
+
+    def items(self):
+        return self.files.items()
+
+    def get(self, rel: str, default: Optional[str] = None) -> Optional[str]:
+        return self.files.get(rel, default)
+
+
+def _manifest_csv(rows: List[List[str]]) -> str:
+    """The export's manifest (action, original path, path in the ZIP, note). Cells that a
+    spreadsheet would run as a formula are prefixed with an apostrophe."""
+    import csv
+    import io
+
+    def cell(value: str) -> str:
+        value = str(value)
+        return "'" + value if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(["action", "original_path", "zip_path", "note"])
+    for row in rows:
+        writer.writerow([cell(v) for v in row])
+    return buf.getvalue()
+
+
+def _conversion_error_message(kind: str) -> str:
+    return CONVERSION_ERROR_MESSAGES.get(kind) or CONVERSION_ERROR_MESSAGES["failed"]
+
+
+def safe_inspection_message(message: Optional[str]) -> Optional[str]:
+    """An inspection message without the parser's own exception text (which can quote
+    paths or file contents): 'PDF appears corrupted or unreadable (<detail>).' keeps only
+    its first part. Anything that still looks like a path becomes a generic message."""
+    if not message:
+        return message
+    text = re.sub(r"\s*\([^()]*(?:\([^()]*\)[^()]*)*\)\s*\.?\s*$", ".", str(message).strip())
+    if _ABS_PATH.search(text) or len(text) > 300:
+        return "This file could not be read."
+    return text
+
+
+def _release_parser_memory() -> None:
+    """MuPDF keeps a cache of decoded pages/images after a document is closed; return it
+    (inspection runs in the API process, which must stay small on a 512 MB instance)."""
+    try:
+        import pymupdf
+
+        pymupdf.TOOLS.store_shrink(100)
+    except Exception:  # noqa: BLE001 - best effort
+        pass
 
 
 class CloudJobError(Exception):
@@ -114,6 +245,8 @@ class CloudService:
         self._sweeper: Optional[threading.Thread] = None
         # Bounds memory: heavy workers (analysis, ZIP export, conversion) queue for a slot.
         self._work_slots = threading.BoundedSemaphore(max(1, settings.max_concurrent_jobs))
+        self._inspect_lock = threading.Lock()
+        self._inspections: "OrderedDict[tuple, Dict[str, Any]]" = OrderedDict()
 
     # ── helpers ──
     def _spawn(self, name: str, target: Callable[[], None]) -> None:
@@ -289,7 +422,9 @@ class CloudService:
     # ── organizer ──
     def start_analysis(self, *, user_id: str, job_id: str) -> Dict[str, Any]:
         job = self._live(user_id, job_id, ORGANIZER)
-        if job["file_count"] == 0:
+        # A picked folder that holds only empty folders has no file to upload; its
+        # declared folders are still worth checking.
+        if job["file_count"] == 0 and self.storage.count_input_dirs(user_id, job["job_id"]) == 0:
             raise CloudJobError("Upload at least one file first.")
         jid = job["job_id"]
         if not self.repo.update_job(job_id=jid, user_id=user_id, now=self.now(), expect_status=("UPLOADING",),
@@ -324,46 +459,119 @@ class CloudService:
             self.repo.update_job(job_id=job_id, user_id=user_id, now=self.now(), expect_status=("ANALYZING",),
                                  status="FAILED", phase_label="Analysis failed.", error_message="The files could not be analyzed.")
 
-    def start_export(self, *, user_id: str, job_id: str, approved_moves: List[str], approved_duplicates: List[str],
-                     approved_empty_files: List[str]) -> Dict[str, Any]:
+    # ── organizer: folders reported by the browser ──
+    def declare_folders(self, *, user_id: str, job_id: str, paths: List[str]) -> Dict[str, Any]:
+        """Records the folders of a picked directory (browsers that expose them: directory
+        picker or drag-and-drop of a folder). Plain file uploads carry no folder that has no
+        files, so without this an empty folder can never be detected. Each folder is created
+        inside the job's private input area; the existing scanner then finds the empty ones."""
         job = self._live(user_id, job_id, ORGANIZER)
+        if job["status"] != "UPLOADING":
+            raise CloudJobError("This job no longer accepts folders.", status=409)
+        if not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
+            raise CloudJobError("Folders must be a list of relative paths.")
+        if len(paths) > MAX_FOLDERS_PER_REQUEST:
+            raise CloudJobError(f"Send at most {MAX_FOLDERS_PER_REQUEST} folders per request.", status=413)
+        clean: List[str] = []
+        for raw in paths:
+            try:
+                clean.append(sanitize_rel_path(raw))
+            except UploadRejected as exc:
+                raise CloudJobError(f"Invalid folder path: {exc}") from None
+        jid = job["job_id"]
+        with self._reserve_lock:
+            if self.storage.count_input_dirs(user_id, jid) + len(clean) > MAX_FOLDERS_PER_JOB:
+                raise CloudJobError("This batch has too many folders.", status=413)
+            created = refused = 0
+            for rel in dict.fromkeys(clean):
+                if self.storage.ensure_input_dir(user_id, jid, rel):
+                    created += 1
+                else:
+                    refused += 1
+        return {"declared": created, "refused": refused}
+
+    # ── organizer: export ──
+    def _export_inputs(self, job: Dict[str, Any]) -> Dict[str, Any]:
         analysis = (job["result"] or {}).get("analysis")
         if job["status"] not in ("READY", "COMPLETED") or not analysis:
             raise CloudJobError("Analyze the batch before exporting.", status=409)
-        plan = self._export_plan(analysis, approved_moves, approved_duplicates, approved_empty_files)
+        return analysis
+
+    def preview_export(self, *, user_id: str, job_id: str, scope: str, approved_moves: List[str],
+                       approved_duplicates: List[str], approved_empty_files: List[str],
+                       approved_empty_folders: List[str]) -> Dict[str, Any]:
+        """What an export would put in the ZIP, checked exactly like the export itself;
+        nothing is built or changed."""
+        job = self._live(user_id, job_id, ORGANIZER)
+        analysis = self._export_inputs(job)
+        plan = self._export_plan(analysis, approved_moves, approved_duplicates, approved_empty_files,
+                                 approved_empty_folders, scope=scope)
+        sizes = {f["rel_path"]: f["size_bytes"] for f in self.repo.list_files(job_id=job["job_id"], user_id=user_id, role=INPUT)}
+        entries = [{"action": plan.actions[rel], "original_path": rel, "zip_path": arc, "size_bytes": sizes.get(rel, 0),
+                    "note": plan.notes.get(rel)} for rel, arc in plan.files.items()]
+        folders = [{"action": "empty_folder", "original_path": rel, "zip_path": arc + "/"} for rel, arc in plan.folders.items()]
+        return {"scope": plan.scope, "zip_name": EXPORT_ZIP_NAMES[plan.scope], "entries": entries, "folders": folders,
+                "file_count": len(entries), "folder_count": len(folders),
+                "total_bytes": sum(e["size_bytes"] for e in entries),
+                "includes_unselected_files": plan.scope == "all"}
+
+    def start_export(self, *, user_id: str, job_id: str, approved_moves: List[str], approved_duplicates: List[str],
+                     approved_empty_files: List[str], approved_empty_folders: Optional[List[str]] = None,
+                     scope: str = "all") -> Dict[str, Any]:
+        job = self._live(user_id, job_id, ORGANIZER)
+        analysis = self._export_inputs(job)
+        plan = self._export_plan(analysis, approved_moves, approved_duplicates, approved_empty_files,
+                                 approved_empty_folders or [], scope=scope)
         self._require_storage_headroom()
         jid = job["job_id"]
         if not self.repo.update_job(job_id=jid, user_id=user_id, now=self.now(), expect_status=("READY", "COMPLETED"),
-                                    status="EXPORTING", phase_label="Building organized ZIP...", progress_pct=5,
-                                    params_json={"approved_moves": len(approved_moves), "approved_duplicates": len(approved_duplicates),
-                                                 "approved_empty_files": len(approved_empty_files)}):
+                                    status="EXPORTING", phase_label=EXPORT_LABELS[plan.scope][0], progress_pct=5,
+                                    params_json={"scope": plan.scope, "approved_moves": len(approved_moves),
+                                                 "approved_duplicates": len(approved_duplicates),
+                                                 "approved_empty_files": len(approved_empty_files),
+                                                 "approved_empty_folders": len(approved_empty_folders or [])}):
             raise CloudJobError("An export is already running.", status=409)
         self._spawn(f"export-{jid[:8]}", lambda: self._export_worker(user_id, jid, plan, analysis))
         return self.repo.get_job(job_id=jid, user_id=user_id)
 
     @staticmethod
-    def _export_plan(analysis: Dict[str, Any], moves: List[str], dups: List[str], empties: List[str]) -> Dict[str, str]:
-        """rel_path -> ZIP path. Every approval is checked against the server's analysis."""
-        def norm(items: List[str]) -> List[str]:
+    def _export_plan(analysis: Dict[str, Any], moves: List[str], dups: List[str], empties: List[str],
+                     empty_folders: Optional[List[str]] = None, *, scope: str = "all") -> "ExportPlan":
+        """rel_path -> ZIP path for each approved file (and each approved empty folder).
+        Every approval is checked against the server's analysis, and a scoped export
+        (one page's workflow) refuses approvals that belong to another workflow."""
+        if scope not in EXPORT_SCOPES:
+            raise CloudJobError("Unknown export type.")
+
+        def norm(items: Optional[List[str]]) -> List[str]:
+            items = items or []
             if not isinstance(items, list) or any(not isinstance(i, str) for i in items):
                 raise CloudJobError("Approvals must be lists of file paths.")
             return [i.strip().replace("\\", "/") for i in items]
 
-        moves, dups, empties = norm(moves), norm(dups), norm(empties)
+        moves, dups, empties, folders = norm(moves), norm(dups), norm(empties), norm(empty_folders)
+        allowed = EXPORT_SCOPES[scope]
+        for name, items in (("moves", moves), ("duplicates", dups), ("empty_files", empties), ("empty_folders", folders)):
+            if items and name not in allowed:
+                raise CloudJobError(f"This export only includes {EXPORT_SCOPE_LABELS[scope]}.")
+        if scope != "all" and not (moves or dups or empties or folders):
+            raise CloudJobError("Select at least one item to export.")
+
         seen: Set[str] = set()
-        for item in moves + dups + empties:
+        for item in moves + dups + empties + folders:
             if item in seen:
                 raise CloudJobError("A file can be approved for only one action.")
             seen.add(item)
 
         movable = {e["original_path"]: e["destination_folder"] for e in (analysis.get("organization_plan") or {}).get("entries", [])
                    if e.get("proposed_action") == "MOVE"}
-        dup_ok: Set[str] = set()
+        dup_ok: Dict[str, str] = {}
         for g in (analysis.get("duplicates") or {}).get("groups", []):
             for f in g.get("files", []):
                 if not f.get("is_suggested_retained") and f.get("path") != g.get("suggested_retained_path"):
-                    dup_ok.add(f["path"])
+                    dup_ok[f["path"]] = g.get("suggested_retained_path") or ""
         empty_ok = {e["path"] for e in (analysis.get("empty_items") or {}).get("empty_files", [])}
+        folder_ok = {e["path"] for e in (analysis.get("empty_items") or {}).get("empty_folders", [])}
 
         for item in moves:
             if item not in movable:
@@ -374,82 +582,138 @@ class CloudService:
         for item in empties:
             if item not in empty_ok:
                 raise CloudJobError(f"Not an empty file in this batch: {item}")
+        for item in folders:
+            if item not in folder_ok:
+                raise CloudJobError(f"Not an empty folder in this batch: {item}")
 
         taken: Set[str] = set()
 
         def place(folder: str, rel: str) -> str:
             return unique_arc(f"{sanitize_rel_path(folder)}/{PurePosixPath(rel).name}", taken)
 
-        mapping: Dict[str, str] = {}
+        plan = ExportPlan(scope=scope)
         for rel in dups:
-            mapping[rel] = place("Duplicates", rel)
+            plan.add(rel, place("Duplicates", rel), "duplicate", f"Duplicate of {dup_ok[rel]}" if dup_ok[rel] else None)
         for rel in empties:
-            mapping[rel] = place("Empty Section/Empty Files", rel)
+            plan.add(rel, place("Empty Section/Empty Files", rel), "empty_file")
         for rel in moves:
-            mapping[rel] = place(movable[rel], rel)
-        return mapping
+            plan.add(rel, place(movable[rel], rel), "organize")
+        for rel in sorted(folders):
+            # The folder structure is kept, so a selected parent and child nest as they did.
+            plan.folders[rel] = f"Empty Section/Empty Folders/{sanitize_rel_path(rel)}"
+        return plan
 
-    def _export_worker(self, user_id: str, job_id: str, plan: Dict[str, str], analysis: Dict[str, Any]) -> None:
+    def _export_worker(self, user_id: str, job_id: str, plan: "ExportPlan", analysis: Dict[str, Any]) -> None:
         try:
             inputs = self.repo.list_files(job_id=job_id, user_id=user_id, role=INPUT)
             out_dir = self.storage.area(user_id, job_id, OUTPUT)
-            self.repo.delete_files(job_id=job_id, user_id=user_id, role=OUTPUT)
-            self.storage.clear_area(user_id, job_id, OUTPUT)
-            taken_full: Set[str] = {v.lower() for v in plan.values()}
-            zip_path = out_dir / "organized.zip"
-            counts = {"organized": 0, "duplicates": 0, "empty_files": 0, "unchanged": 0}
+            scoped = plan.scope != "all"
+            if scoped:
+                # Each page keeps its own latest ZIP: a new export replaces only its own.
+                zip_rel = f"export-{plan.scope}.zip"
+                self.repo.delete_files(job_id=job_id, user_id=user_id, role=OUTPUT, rel_path=zip_rel)
+                (out_dir / zip_rel).unlink(missing_ok=True)
+            else:
+                zip_rel = "organized.zip"
+                self.repo.delete_files(job_id=job_id, user_id=user_id, role=OUTPUT)
+                self.storage.clear_area(user_id, job_id, OUTPUT)
+            taken_full: Set[str] = {v.lower() for v in plan.files.values()}
+            zip_path = out_dir / zip_rel
+            counts = {"organized": 0, "duplicates": 0, "empty_files": 0, "empty_folders": 0, "unchanged": 0}
+            # A page's own export holds only what was approved there; the combined export
+            # ("all", the original behaviour) also carries every other file unchanged.
+            selected = [f for f in inputs if f["rel_path"] in plan.files] if scoped else inputs
+            manifest: List[List[str]] = []
             with zipfile.ZipFile(zip_path, "x", compression=zipfile.ZIP_DEFLATED) as zf:
-                for i, f in enumerate(inputs):
+                for i, f in enumerate(selected):
                     src = self.storage.resolve_key(user_id, job_id, f["storage_key"])
                     if not src.is_file() or src.stat().st_size != f["size_bytes"] or _sha256_file(src) != f["sha256"]:
                         raise RuntimeError("an uploaded file changed or disappeared")
                     rel = f["rel_path"]
-                    arc = plan.get(rel)
+                    arc = plan.files.get(rel)
                     if arc is None:
                         arc = unique_arc(rel, taken_full)  # keep both: never overwrite inside the ZIP
                         counts["unchanged"] += 1
-                    elif arc.startswith("Duplicates/"):
-                        counts["duplicates"] += 1
-                    elif arc.startswith("Empty Section/"):
-                        counts["empty_files"] += 1
                     else:
-                        counts["organized"] += 1
+                        counts[{"duplicate": "duplicates", "empty_file": "empty_files"}.get(plan.actions[rel], "organized")] += 1
+                        manifest.append([plan.actions[rel], rel, arc, plan.notes.get(rel) or ""])
                     zf.write(src, arc)
                     if i % 25 == 0:
                         self.repo.update_job(job_id=job_id, user_id=user_id, now=self.now(), expect_status=("EXPORTING",),
-                                             progress_pct=5 + int(90 * (i + 1) / max(1, len(inputs))))
+                                             progress_pct=5 + int(90 * (i + 1) / max(1, len(selected))))
+                for rel, arc in plan.folders.items():
+                    zf.writestr(zipfile.ZipInfo(arc + "/"), b"")
+                    counts["empty_folders"] += 1
+                    manifest.append(["empty_folder", rel + "/", arc + "/", ""])
+                if scoped:
+                    zf.writestr(EXPORT_MANIFEST_NAME, _manifest_csv(manifest))
+            if plan.files and len(selected) != (len(plan.files) if scoped else len(inputs)):
+                raise RuntimeError("an approved file is missing from the batch")
             size = zip_path.stat().st_size
-            self.repo.add_file(file_id=str(uuid.uuid4()), job_id=job_id, user_id=user_id, role=OUTPUT,
-                               display_name="TaskPilot-organized.zip", rel_path="organized.zip",
-                               storage_key=self.storage.key_for(user_id, job_id, zip_path), size_bytes=size,
-                               sha256=_sha256_file(zip_path), now=self.now())
-            result = {"analysis": analysis, "export": counts}
+            rec = self.repo.add_file(file_id=str(uuid.uuid4()), job_id=job_id, user_id=user_id, role=OUTPUT,
+                                     display_name=EXPORT_ZIP_NAMES[plan.scope], rel_path=zip_rel,
+                                     storage_key=self.storage.key_for(user_id, job_id, zip_path), size_bytes=size,
+                                     sha256=_sha256_file(zip_path), now=self.now())
+            summary = {**counts, "scope": plan.scope}
+            current = (self.repo.get_job(job_id=job_id, user_id=user_id) or {}).get("result") or {}
+            exports = dict(current.get("exports") or {}) if scoped else {}
+            exports[plan.scope] = {**summary, "file_id": rec["file_id"]}
+            result = {"analysis": analysis, "export": summary, "exports": exports}
             self.repo.update_job(job_id=job_id, user_id=user_id, now=self.now(), expect_status=("EXPORTING",),
-                                 status="COMPLETED", phase_label="Organized ZIP is ready to download.", progress_pct=100,
+                                 status="COMPLETED", phase_label=EXPORT_LABELS[plan.scope][1], progress_pct=100,
                                  result_json=result, error_message=None)
         except Exception as exc:  # noqa: BLE001
-            log.warning("cloud export failed: %s", exc.__class__.__name__)
+            log.warning("cloud export failed: job=%s scope=%s error=%s", job_id[:8], plan.scope, exc.__class__.__name__)
             self.repo.update_job(job_id=job_id, user_id=user_id, now=self.now(), expect_status=("EXPORTING",),
                                  status="READY", phase_label="Export failed.", error_message="The ZIP could not be built.")
 
     # ── converter ──
-    def inspect(self, *, user_id: str, job_id: str) -> Dict[str, Any]:
-        from conversion.conversion_service import inspect_files_for_conversion
+    def _inspection_key(self, user_id: str, job_id: str, inputs: List[Dict[str, Any]]) -> tuple:
+        return (user_id, job_id, tuple(sorted((f["file_id"], f["sha256"], int(f["size_bytes"])) for f in inputs)))
 
+    def inspect(self, *, user_id: str, job_id: str) -> Dict[str, Any]:
+        """What each uploaded file is, whether it can be converted, and the formats all the
+        valid files share. Cached for the job's exact set of uploads (a new upload changes
+        the key), so a second request does not parse every file again."""
         job = self._live(user_id, job_id, CONVERTER)
         inputs = self.repo.list_files(job_id=job["job_id"], user_id=user_id, role=INPUT)
         if not inputs:
             raise CloudJobError("Upload at least one file first.")
-        paths = [str(self.storage.resolve_key(user_id, job["job_id"], f["storage_key"])) for f in inputs]
-        root = str(self.storage.job_dir(user_id, job["job_id"]).resolve())
-        # The job folder stands in for the desktop: the server's own Desktop is never consulted.
-        result = inspect_files_for_conversion(paths, desktop_override=root).model_dump()
+        key = self._inspection_key(user_id, job["job_id"], inputs)
+        with self._inspect_lock:
+            cached = self._inspections.get(key)
+            if cached is not None:
+                self._inspections.move_to_end(key)
+                return deepcopy(cached)
+        data = self._inspect_uncached(user_id, job["job_id"], inputs)
+        with self._inspect_lock:
+            self._inspections[key] = deepcopy(data)
+            while len(self._inspections) > _INSPECTION_CACHE_SIZE:
+                self._inspections.popitem(last=False)
+        return data
+
+    def _inspect_uncached(self, user_id: str, job_id: str, inputs: List[Dict[str, Any]]) -> Dict[str, Any]:
+        from conversion.conversion_service import inspect_files_for_conversion
+
+        paths = [str(self.storage.resolve_key(user_id, job_id, f["storage_key"])) for f in inputs]
+        root = str(self.storage.job_dir(user_id, job_id).resolve())
+        try:
+            # The job folder stands in for the desktop: the server's own Desktop is never consulted.
+            result = inspect_files_for_conversion(paths, desktop_override=root).model_dump()
+        finally:
+            _release_parser_memory()
         data = relativize(result, root)
         data["default_destination"] = ""
         by_rel = {f["storage_key"]: f["file_id"] for f in inputs}
         for f in data.get("files", []):
             f["file_id"] = by_rel.get(f.get("original_path"))
+            f["error_message"] = safe_inspection_message(f.get("error_message"))
         return data
+
+    def _forget_inspections(self, job_id: str) -> None:
+        with self._inspect_lock:
+            for key in [k for k in self._inspections if k[1] == job_id]:
+                self._inspections.pop(key, None)
 
     def start_conversion(self, *, user_id: str, job_id: str, target_format: str, conversion_mode: Optional[str]) -> Dict[str, Any]:
         from conversion.conversion_service import TARGET_METADATA
@@ -461,28 +725,37 @@ class CloudService:
         mode = (conversion_mode or "").strip().lower() or None
         if mode and mode not in ("editable", "preserve_appearance"):
             raise CloudJobError("Unsupported conversion mode.")
-        inspection = self.inspect(user_id=user_id, job_id=job_id)
-        if target not in {t["target_format"] for t in inspection["compatible_targets"]}:
-            raise CloudJobError("This format is not available for all uploaded files.")
+        if job["status"] != "UPLOADING":
+            raise CloudJobError("This job was already converted.", status=409)
+        inspection = self.inspect(user_id=user_id, job_id=job_id)  # cached from the format choice
         valid = [f for f in inspection["files"] if f.get("valid")]
         if not valid:
             raise CloudJobError("None of the uploaded files can be converted.")
+        if target not in {t["target_format"] for t in inspection["compatible_targets"]}:
+            raise CloudJobError("This format is not available for all uploaded files.")
         self._require_storage_headroom()
         jid = job["job_id"]
+        skipped = [{"name": f["name"], "status": "SKIPPED", "error_code": "invalid",
+                    "error_message": f.get("error_message") or "This file cannot be converted."}
+                   for f in inspection["files"] if not f.get("valid")]
         if not self.repo.update_job(job_id=jid, user_id=user_id, now=self.now(), expect_status=("UPLOADING",),
                                     status="PROCESSING", phase_label=f"Converting {len(valid)} file(s) to {target}...",
                                     progress_pct=5, params_json={"target_format": target, "conversion_mode": mode}):
             raise CloudJobError("This job was already converted.", status=409)
-        self._spawn(f"convert-{jid[:8]}", lambda: self._convert_worker(user_id, jid, target, mode, valid))
+        self._forget_inspections(jid)
+        self._spawn(f"convert-{jid[:8]}", lambda: self._convert_worker(user_id, jid, target, mode, valid, skipped))
         return self.repo.get_job(job_id=jid, user_id=user_id)
 
-    def _convert_worker(self, user_id: str, job_id: str, target: str, mode: Optional[str], valid: List[Dict[str, Any]]) -> None:
+    def _convert_worker(self, user_id: str, job_id: str, target: str, mode: Optional[str], valid: List[Dict[str, Any]],
+                        skipped: Optional[List[Dict[str, Any]]] = None) -> None:
         # Phase 4: every conversion runs in an isolated child process (cloud/sandbox.py).
-        from .sandbox import run_conversion
+        from .sandbox import SandboxError, run_conversion
 
-        out_dir = str(self.storage.area(user_id, job_id, OUTPUT))
+        out_root = self.storage.area(user_id, job_id, OUTPUT)
+        out_dir = str(out_root)
         work_dir = self.storage.job_dir(user_id, job_id) / "work"
         reserved: Set[str] = set()
+        recorded: Set[str] = set()
         items: List[Dict[str, Any]] = []
         done = failed = 0
 
@@ -491,47 +764,124 @@ class CloudService:
             key = self.storage.key_for(user_id, job_id, p)  # raises if outside the job folder
             if not key.startswith(f"{OUTPUT}/"):
                 raise RuntimeError("converter output outside the output folder")
-            return self.repo.add_file(file_id=str(uuid.uuid4()), job_id=job_id, user_id=user_id, role=OUTPUT,
-                                      display_name=p.name, rel_path=p.name, storage_key=key,
-                                      size_bytes=p.stat().st_size, sha256=_sha256_file(p), now=self.now())
+            if not p.is_file():
+                raise RuntimeError("converter output is missing")
+            rec = self.repo.add_file(file_id=str(uuid.uuid4()), job_id=job_id, user_id=user_id, role=OUTPUT,
+                                     display_name=p.name, rel_path=p.name, storage_key=key,
+                                     size_bytes=p.stat().st_size, sha256=_sha256_file(p), now=self.now())
+            recorded.add(p.name.lower())
+            return rec
+
+        def discard_unrecorded() -> None:
+            """Files a failed conversion left behind (e.g. pages written before a timeout
+            killed the child) are neither listed nor downloadable: remove them."""
+            try:
+                for p in out_root.iterdir():
+                    if p.is_file() and p.name.lower() not in recorded:
+                        p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        def describe(exc: BaseException) -> tuple:
+            if isinstance(exc, SandboxError):
+                return exc.kind, exc.error_class or "SandboxError", exc.returncode
+            return "failed", exc.__class__.__name__, None
+
+        def log_failure(index: int, source_format: str, exc: BaseException, started: float) -> str:
+            kind, error_class, code = describe(exc)
+            # Diagnostics for developers; no file names, paths or exception text.
+            log.warning("cloud conversion item failed: job=%s item=%d source=%s target=%s kind=%s error=%s exit=%s "
+                        "elapsed=%.1fs", job_id[:8], index, source_format, target, kind, error_class, code,
+                        time.monotonic() - started)
+            return kind
 
         try:
             srcs = [str(self.storage.resolve_key(user_id, job_id, f["original_path"])) for f in valid]
             if target == "MERGE_PDF":
-                merged = run_conversion({"op": "merge", "sources": srcs, "out_dir": out_dir, "reserved": sorted(reserved)},
-                                        work_dir=work_dir)["output"]
-                rec = record(merged)
-                done = len(valid)
-                items = [{"name": f["name"], "status": "COMPLETED", "output_file_id": rec["file_id"]} for f in valid]
+                started = time.monotonic()
+                try:
+                    merged = run_conversion({"op": "merge", "sources": srcs, "out_dir": out_dir, "reserved": []},
+                                            work_dir=work_dir)["output"]
+                    rec = record(merged)
+                    done = len(valid)
+                    items = [{"name": f["name"], "status": "COMPLETED", "output_file_id": rec["file_id"],
+                              "output_file_ids": [rec["file_id"]]} for f in valid]
+                except Exception as exc:  # noqa: BLE001
+                    kind = log_failure(0, "MERGE", exc, started)
+                    discard_unrecorded()
+                    failed = len(valid)
+                    items = [{"name": f["name"], "status": "FAILED", "error_code": kind,
+                              "error_message": _conversion_error_message(kind)} for f in valid]
             else:
                 for i, (f, src) in enumerate(zip(valid, srcs)):
+                    started = time.monotonic()
                     try:
                         res = run_conversion({"op": "item", "source": src, "source_format": f["source_format"], "target": target,
                                               "mode": mode, "out_dir": out_dir, "reserved": sorted(reserved)},
                                              work_dir=work_dir)
-                        out, warnings = res["output"], res["warnings"]
-                        reserved.add(out.lower())
-                        rec = record(out)
-                        items.append({"name": f["name"], "status": "COMPLETED", "output_file_id": rec["file_id"], "warnings": warnings})
+                        outputs = res.get("outputs") or [res["output"]]
+                        recs = [record(path) for path in outputs]
+                        for path in outputs:
+                            reserved.add(str(path).lower())
+                        item = {"name": f["name"], "status": "COMPLETED", "output_file_id": recs[0]["file_id"],
+                                "output_file_ids": [r["file_id"] for r in recs], "warnings": res.get("warnings", [])}
+                        if isinstance(res.get("quality"), dict):
+                            item["quality"] = res["quality"]  # PDF -> DOCX quality report
+                        items.append(item)
                         done += 1
                     except Exception as exc:  # noqa: BLE001 - one file failing does not stop the batch
-                        log.info("cloud conversion item failed: %s", exc.__class__.__name__)
-                        items.append({"name": f["name"], "status": "FAILED", "error_message": "This file could not be converted."})
+                        kind = log_failure(i, f.get("source_format") or "?", exc, started)
+                        discard_unrecorded()
+                        items.append({"name": f["name"], "status": "FAILED", "error_code": kind,
+                                      "error_message": _conversion_error_message(kind)})
                         failed += 1
                     self.repo.update_job(job_id=job_id, user_id=user_id, now=self.now(), expect_status=("PROCESSING",),
                                          progress_pct=5 + int(90 * (i + 1) / len(valid)),
                                          phase_label=f"Converted {done} of {len(valid)}...")
             status = "COMPLETED" if failed == 0 else ("PARTIAL" if done else "FAILED")
+            kinds = {it.get("error_code") for it in items if it["status"] == "FAILED"}
+            job_error = None
+            if not done:
+                job_error = _conversion_error_message(kinds.pop()) if len(kinds) == 1 else "No file could be converted."
             self.repo.update_job(job_id=job_id, user_id=user_id, now=self.now(), expect_status=("PROCESSING",),
                                  status=status, progress_pct=100,
                                  phase_label=f"{done} converted, {failed} failed." if failed else f"{done} file(s) converted.",
-                                 result_json={"target_format": target, "items": items, "completed_count": done, "failed_count": failed},
-                                 error_message=None if done else "No file could be converted.")
+                                 result_json={"target_format": target, "items": items + list(skipped or []),
+                                              "completed_count": done, "failed_count": failed,
+                                              "skipped_count": len(skipped or [])},
+                                 error_message=job_error)
         except Exception as exc:  # noqa: BLE001
-            log.warning("cloud conversion failed: %s", exc.__class__.__name__)
+            log.warning("cloud conversion failed: job=%s target=%s error=%s", job_id[:8], target, exc.__class__.__name__)
+            discard_unrecorded()
             self.repo.update_job(job_id=job_id, user_id=user_id, now=self.now(), expect_status=("PROCESSING",),
                                  status="FAILED", phase_label="Conversion failed.", error_message="The conversion could not be completed.",
-                                 result_json={"target_format": target, "items": items, "completed_count": done, "failed_count": failed})
+                                 result_json={"target_format": target, "items": items + list(skipped or []),
+                                              "completed_count": done, "failed_count": failed,
+                                              "skipped_count": len(skipped or [])})
+
+    def outputs_zip(self, *, user_id: str, job_id: str) -> tuple:
+        """Every output of a converter job in one ZIP (stored, not recompressed: most
+        outputs are already compressed and the server CPU is small). Written to the job's
+        work folder; the caller deletes it after sending. Returns (path, download_name)."""
+        job = self._live(user_id, job_id, CONVERTER)
+        outputs = self.repo.list_files(job_id=job["job_id"], user_id=user_id, role=OUTPUT)
+        if not outputs:
+            raise CloudJobError("This job has no converted files.", status=404)
+        work = self.storage.job_dir(user_id, job["job_id"]) / "work"
+        work.mkdir(parents=True, exist_ok=True)
+        zip_path = work / f"outputs-{uuid.uuid4().hex}.zip"
+        taken: Set[str] = set()
+        try:
+            with zipfile.ZipFile(zip_path, "x", compression=zipfile.ZIP_STORED) as zf:
+                for f in outputs:
+                    src = self.storage.resolve_key(user_id, job["job_id"], f["storage_key"])
+                    if not src.is_file():
+                        raise CloudJobError("A converted file is missing. Please convert again.", status=410)
+                    zf.write(src, unique_arc(PurePosixPath(f["display_name"]).name, taken))
+        except BaseException:
+            zip_path.unlink(missing_ok=True)
+            raise
+        return zip_path, "TaskPilot-converted.zip"
 
     # ── downloads / previews ──
     def file_for_download(self, *, user_id: str, job_id: str, file_id: str) -> tuple:

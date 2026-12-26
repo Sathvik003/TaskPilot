@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   AlertTriangle,
@@ -14,6 +14,8 @@ import {
 import { formatBytes } from '../../utils/workspaceHelpers';
 import { getConversionFileUrl } from '../../services/conversionApi';
 import OutputPreviewPanel from './OutputPreviewPanel';
+import QualityBadge from './QualityBadge';
+import { burst } from '../motion/particleBurst';
 
 function getBasename(pathStr) {
   if (!pathStr) return '';
@@ -57,6 +59,16 @@ export default function ConversionCompleteView({
     }));
   };
 
+  // Particle burst once when a job finishes with every file converted.
+  const successIconRef = useRef(null);
+  const burstJobRef = useRef(null);
+  const jobDone = job?.status === 'COMPLETED' ? job.job_id : null;
+  useEffect(() => {
+    if (!jobDone || burstJobRef.current === jobDone) return;
+    burstJobRef.current = jobDone;
+    burst(successIconRef.current);
+  }, [jobDone]);
+
   if (!job || ['QUEUED', 'PROCESSING'].includes(job.status)) return null;
 
   const activeItem = items[selectedIdx] || items[0] || null;
@@ -80,14 +92,18 @@ export default function ConversionCompleteView({
       ? activeItem.warnings
       : job.warnings || [];
 
-  const handleOpenFile = async () => {
-    if (!activeOutputPath) return;
+  const activeQuality = activeItem?.quality || null;
+  const extraOutputs = Array.isArray(activeItem?.extra_outputs) ? activeItem.extra_outputs : [];
+
+  const openPath = async (path) => {
+    if (!path) return;
     if (typeof window !== 'undefined' && window.electronAPI?.openPath) {
-      await window.electronAPI.openPath(activeOutputPath);
+      await window.electronAPI.openPath(path);
       return;
     }
-    window.open(getConversionFileUrl(activeOutputPath, { download: false }), '_blank', 'noopener,noreferrer');
+    window.open(getConversionFileUrl(path, { download: false }), '_blank', 'noopener,noreferrer');
   };
+  const handleOpenFile = () => openPath(activeOutputPath);
 
   return (
     <div
@@ -103,6 +119,7 @@ export default function ConversionCompleteView({
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex items-start gap-3">
           <div
+            ref={successIconRef}
             className={`p-2.5 rounded-2xl flex-shrink-0 ${
               isPureSuccess
                 ? 'bg-emerald-500/15 text-emerald-700'
@@ -232,7 +249,11 @@ export default function ConversionCompleteView({
                     {formatBytes(activeItem.output_size_bytes)}
                   </span>
                 )}
+                {activeItem.status === 'COMPLETED' && <QualityBadge quality={activeQuality} />}
               </div>
+              {activeItem.status === 'COMPLETED' && activeQuality?.summary && (
+                <p className="text-[11px] text-[#5A5B63]">{activeQuality.summary}</p>
+              )}
               <div className="text-[11px] font-mono text-[#85858D] truncate">
                 {activeOutputPath || activeItem.error_message || 'No output generated'}
               </div>
@@ -291,6 +312,45 @@ export default function ConversionCompleteView({
                   <li key={idx}>{w}</li>
                 ))}
               </ul>
+            </div>
+          )}
+
+          {/* Companion outputs, e.g. the image-based exact-layout copy of a PDF -> Word conversion */}
+          {activeItem.status === 'COMPLETED' && extraOutputs.length > 0 && (
+            <div className="p-3.5 rounded-xl bg-[#F5F5F2] border border-[#191A1D]/[0.08] text-xs space-y-2">
+              {extraOutputs.map((extra) => (
+                <div key={extra.path} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-[#191A1D] truncate">{getBasename(extra.path)}</div>
+                    <div className="text-[11px] text-[#5A5B63]">
+                      {extra.label || 'Additional output'}
+                      {extra.kind === 'exact_layout' &&
+                        ' — each page is an image, so it looks like the PDF but its text cannot be edited.'}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 flex-shrink-0">
+                    <button
+                      type="button"
+                      disabled={savingAs}
+                      onClick={() => executeSaveAs(extra.path)}
+                      aria-label={`Save As ${getBasename(extra.path)}`}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-[#EAEAE4] border border-[#191A1D]/[0.1] font-semibold text-[#191A1D] cursor-pointer disabled:opacity-60"
+                    >
+                      <Download size={13} />
+                      Save As
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openPath(extra.path)}
+                      aria-label={`Open ${getBasename(extra.path)}`}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white hover:bg-[#EAEAE4] border border-[#191A1D]/[0.1] font-semibold text-[#191A1D] cursor-pointer"
+                    >
+                      <ExternalLink size={13} className="text-[#7770E8]" />
+                      Open
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           )}
 

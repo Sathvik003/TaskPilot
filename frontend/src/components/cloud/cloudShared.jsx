@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { AlertTriangle, Clock, Download, RefreshCw, Trash2 } from 'lucide-react';
 import { cloudApi, formatBytes } from '../../services/cloudApi';
+import HoldToConfirmButton from '../motion/HoldToConfirmButton';
 
 export function ErrorBanner({ message, onDismiss }) {
   if (!message) return null;
@@ -80,15 +81,15 @@ export function JobFooter({ job, onDeleted, onNew, newLabel = 'Start a new batch
       )}
       <div className="ml-auto flex items-center gap-2">
         {job.files_available && (
-          <button
-            type="button"
-            onClick={remove}
+          <HoldToConfirmButton
+            onConfirm={remove}
             disabled={deleting}
+            aria-label="Delete files now (press and hold)"
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white hover:bg-red-50 border border-[#191A1D]/[0.12] text-xs font-semibold text-red-700 cursor-pointer disabled:opacity-50"
           >
             <Trash2 size={13} />
             {deleting ? 'Deleting...' : 'Delete files now'}
-          </button>
+          </HoldToConfirmButton>
         )}
         {onNew && (
           <button

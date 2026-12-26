@@ -91,6 +91,10 @@ class ConversionItemStatus(BaseModel):
     output_size_bytes: Optional[int] = None
     error_message: Optional[str] = None
     warnings: List[str] = Field(default_factory=list)
+    # PDF -> DOCX: evidence-based quality report (pdf_docx_quality.assess_docx) and companion
+    # files such as the image-based exact-layout copy ({"path", "kind", "label"}).
+    quality: Optional[Dict[str, Any]] = None
+    extra_outputs: List[Dict[str, str]] = Field(default_factory=list)
 
 
 class ConversionJobStatusResponse(BaseModel):

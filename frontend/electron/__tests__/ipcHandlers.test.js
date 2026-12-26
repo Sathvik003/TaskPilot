@@ -14,7 +14,9 @@ const {
   UntrustedSenderError,
   createIpcHandlers,
   createSenderValidator,
+  POSIX_LAUNCH_BLOCKED_EXTENSIONS,
   decodeClipboardFileName,
+  fileUrlsToPaths,
   isLaunchBlocked,
   registerIpcHandlers,
   validateLocalPath,
@@ -71,6 +73,7 @@ describe('registerIpcHandlers', () => {
     const handlers = {
       openPath: vi.fn(async () => ({ ok: true })),
       selectFiles: vi.fn(async () => ['C:\\a.txt']),
+      selectFolder: vi.fn(async () => 'C:\\picked'),
       getClipboardFiles: vi.fn(async () => []),
       saveFileAs: vi.fn(async () => null),
     };
@@ -79,10 +82,10 @@ describe('registerIpcHandlers', () => {
     return { registered, handlers, onRejected, channels };
   }
 
-  it('registers exactly the four file-helper channels', () => {
+  it('registers exactly the five file-helper channels', () => {
     const { registered, channels } = setup(true);
     expect([...registered.keys()].sort()).toEqual(Object.values(CHANNELS).sort());
-    expect(channels).toHaveLength(4);
+    expect(channels).toHaveLength(5);
   });
 
   it('runs handlers for a trusted sender', async () => {
@@ -90,6 +93,8 @@ describe('registerIpcHandlers', () => {
     await expect(registered.get(CHANNELS.selectFiles)({})).resolves.toEqual(['C:\\a.txt']);
     await registered.get(CHANNELS.openPath)({}, 'C:\\x.pdf', 'extra-arg-ignored');
     expect(handlers.openPath).toHaveBeenCalledWith('C:\\x.pdf');
+    await expect(registered.get(CHANNELS.selectFolder)({}, 'destination', 'extra')).resolves.toBe('C:\\picked');
+    expect(handlers.selectFolder).toHaveBeenCalledWith('destination');
   });
 
   it('rejects every channel for an untrusted sender before the handler runs', async () => {
@@ -99,7 +104,7 @@ describe('registerIpcHandlers', () => {
       expect(channel).toMatch(/^taskpilot:/);
     }
     for (const h of Object.values(handlers)) expect(h).not.toHaveBeenCalled();
-    expect(onRejected).toHaveBeenCalledTimes(4);
+    expect(onRejected).toHaveBeenCalledTimes(5);
   });
 });
 
@@ -318,6 +323,29 @@ describe('file helpers', () => {
     expect(dialog.showOpenDialog.mock.calls[0][1].properties).toEqual(['openFile', 'multiSelections']);
   });
 
+  it('selectFolder opens a directory-only dialog and returns the validated folder or null', async () => {
+    const dialog = {
+      showOpenDialog: vi
+        .fn()
+        .mockResolvedValueOnce({ canceled: false, filePaths: ['D:/photos/../photos/2024'] })
+        .mockResolvedValueOnce({ canceled: true, filePaths: [] })
+        .mockResolvedValueOnce({ canceled: false, filePaths: ['\\\\srv\\share'] })
+        .mockResolvedValueOnce({ canceled: false, filePaths: [] }),
+    };
+    const fsStub = makeFs();
+    const h = createIpcHandlers({ dialog, shell: {}, fs: fsStub, clipboard: {}, getMainWindow: () => 'WIN' });
+    await expect(h.selectFolder('organize')).resolves.toBe('D:\\photos\\2024');
+    await expect(h.selectFolder('destination')).resolves.toBeNull();
+    await expect(h.selectFolder('organize')).resolves.toBeNull(); // network share refused
+    await expect(h.selectFolder()).resolves.toBeNull();
+    const [win, opts] = dialog.showOpenDialog.mock.calls[0];
+    expect(win).toBe('WIN');
+    expect(opts.properties).toEqual(['openDirectory', 'createDirectory']);
+    expect(opts.title).toMatch(/organize/);
+    expect(dialog.showOpenDialog.mock.calls[1][1].title).toMatch(/save converted/);
+    expect(fsStub.promises.stat).not.toHaveBeenCalled(); // it only reports the choice
+  });
+
   it('saveFileAs returns the chosen path or null; it does not write anything itself', async () => {
     const dialog = { showSaveDialog: vi.fn().mockResolvedValueOnce({ canceled: false, filePath: 'D:\\out.pdf' }).mockResolvedValueOnce({ canceled: true }) };
     const fsStub = makeFs();
@@ -369,13 +397,13 @@ describe('preload bridge', () => {
     return { exposed, invoke, requested };
   }
 
-  it('exposes only window.electronAPI with the four existing helpers, the auth bridge and the optimizer bridge', () => {
+  it('exposes only window.electronAPI with the five file helpers, the auth bridge and the optimizer bridge', () => {
     const { exposed, requested } = loadPreload();
     expect(Object.keys(exposed)).toEqual(['electronAPI']);
     // Phase 1D-2 adds `auth` (covered by authIpc.test.js); Phase 4 adds `optimizer`
     // (covered by desktopOptimizer.test.js); nothing else.
     expect(Object.keys(exposed.electronAPI).sort()).toEqual([
-      'auth', 'getClipboardFiles', 'openPath', 'optimizer', 'saveFileAs', 'selectFiles',
+      'auth', 'getClipboardFiles', 'openPath', 'optimizer', 'saveFileAs', 'selectFiles', 'selectFolder',
     ]);
     expect(Object.keys(exposed.electronAPI.optimizer)).toEqual(['run']);
     expect(Object.isFrozen(exposed.electronAPI)).toBe(true);
@@ -388,11 +416,15 @@ describe('preload bridge', () => {
     await exposed.electronAPI.selectFiles();
     await exposed.electronAPI.getClipboardFiles();
     await exposed.electronAPI.saveFileAs('C:\\b.pdf');
+    await exposed.electronAPI.selectFolder('destination');
+    await exposed.electronAPI.selectFolder({ evil: true });
     expect(invoke.mock.calls).toEqual([
       [CHANNELS.openPath, 'C:\\a.txt'],
       [CHANNELS.selectFiles],
       [CHANNELS.getClipboardFiles],
       [CHANNELS.saveFileAs, 'C:\\b.pdf'],
+      [CHANNELS.selectFolder, 'destination'],
+      [CHANNELS.selectFolder, 'organize'],
     ]);
   });
 
@@ -400,5 +432,73 @@ describe('preload bridge', () => {
     const { exposed, invoke } = loadPreload();
     await exposed.electronAPI.openPath({ toString: () => 'C:\\x' });
     expect(typeof invoke.mock.calls[0][1]).toBe('string');
+  });
+});
+
+describe('macOS and Linux (Phase 4)', () => {
+  const statFile = { isFile: () => true, isDirectory: () => false };
+  const statDir = { isFile: () => false, isDirectory: () => true };
+  const makeFs = (stat = async () => ({ ...statFile, mode: 0o644 })) => ({
+    promises: { stat: vi.fn(stat), realpath: vi.fn(async (p) => p) },
+  });
+
+  it.each(['darwin', 'linux'])('validateLocalPath accepts absolute POSIX paths on %s', (platform) => {
+    expect(validateLocalPath('/Users/me/docs/../docs/a.pdf', platform)).toBe('/Users/me/docs/a.pdf');
+    expect(validateLocalPath('/home/me/My Files/a b.txt', platform)).toBe('/home/me/My Files/a b.txt');
+  });
+
+  it.each([[123], [''], ['docs/a.pdf'], ['./a'], ['~/a.pdf'], ['//server/share'], ['file:///etc/passwd'], ['smb://srv/a'], ['/tmp/bad\0name'], ['C:\\x.pdf']])(
+    'validateLocalPath rejects %j on linux',
+    (value) => {
+      expect(() => validateLocalPath(value, 'linux')).toThrow();
+    },
+  );
+
+  it('blocks app bundles, scripts, packages and libraries; allows documents', () => {
+    for (const p of ['/Applications/Calc.app', '/x/Thing.app/Contents/MacOS/run', '/x/a.command', '/x/a.sh', '/x/a.desktop',
+      '/x/TaskPilot.AppImage', '/x/a.deb', '/x/a.so', '/x/a.dylib', '/x/a.pkg', '/x/a.dmg', '/x/a.py', '/x/a.jar', '/x/a.scpt', '/x/a.webloc']) {
+      expect(isLaunchBlocked(p, 'darwin') || isLaunchBlocked(p, 'linux'), p).toBe(true);
+    }
+    for (const p of ['/x/report.pdf', '/x/photo.jpg', '/x/notes.txt', '/x/sheet.xlsx', '/x/README']) {
+      expect(isLaunchBlocked(p, 'linux'), p).toBe(false);
+      expect(isLaunchBlocked(p, 'darwin'), p).toBe(false);
+    }
+    expect(POSIX_LAUNCH_BLOCKED_EXTENSIONS.has('.appimage')).toBe(true);
+  });
+
+  it('openPath reveals (never opens) executable files and app bundles, and names Finder on macOS', async () => {
+    const shell = { openPath: vi.fn(async () => ''), showItemInFolder: vi.fn() };
+    const execFs = makeFs(async () => ({ ...statFile, mode: 0o755 }));
+    const mac = createIpcHandlers({ shell, fs: execFs, dialog: {}, clipboard: {}, getMainWindow: () => null, platform: 'darwin' });
+    await expect(mac.openPath('/Users/me/tool')).rejects.toThrow(/shown in Finder/);
+    const bundle = createIpcHandlers({ shell, fs: makeFs(async () => ({ ...statDir, mode: 0o755 })), dialog: {}, clipboard: {}, getMainWindow: () => null, platform: 'darwin' });
+    await expect(bundle.openPath('/Applications/Calc.app')).rejects.toThrow(/does not launch/);
+    const linux = createIpcHandlers({ shell, fs: makeFs(), dialog: {}, clipboard: {}, getMainWindow: () => null, platform: 'linux' });
+    await expect(linux.openPath('/home/me/run.sh')).rejects.toThrow(/the file manager/);
+    expect(shell.openPath).not.toHaveBeenCalled();
+    expect(shell.showItemInFolder).toHaveBeenCalledTimes(3);
+    await expect(linux.openPath('/home/me/report.pdf')).resolves.toEqual({ ok: true });
+    expect(shell.openPath).toHaveBeenCalledWith('/home/me/report.pdf');
+  });
+
+  it('fileUrlsToPaths keeps only local file: URLs', () => {
+    expect(fileUrlsToPaths(['file:///home/me/a%20b.pdf', '# comment', 'https://x/y', 'file://remote-host/share/a.txt', 'file://localhost/tmp/c.txt', '']))
+      .toEqual(['/home/me/a b.pdf', '/tmp/c.txt']);
+    expect(fileUrlsToPaths([])).toEqual([]);
+  });
+
+  it('getClipboardFiles reads file URLs (public.file-url on macOS, text/uri-list on Linux)', async () => {
+    const mac = { read: vi.fn((fmt) => (fmt === 'public.file-url' ? 'file:///Users/me/a.pdf' : '')) };
+    const hMac = createIpcHandlers({ dialog: {}, shell: {}, fs: makeFs(), clipboard: mac, getMainWindow: () => null, platform: 'darwin' });
+    await expect(hMac.getClipboardFiles()).resolves.toEqual(['/Users/me/a.pdf']);
+    const lin = { readBuffer: vi.fn((fmt) => (fmt === 'text/uri-list' ? Buffer.from('file:///home/me/a.pdf\r\nfile:///home/me/b.png\r\n') : Buffer.alloc(0))) };
+    const hLin = createIpcHandlers({ dialog: {}, shell: {}, fs: makeFs(), clipboard: lin, getMainWindow: () => null, platform: 'linux' });
+    await expect(hLin.getClipboardFiles()).resolves.toEqual(['/home/me/a.pdf', '/home/me/b.png']);
+  });
+
+  it('selectFolder returns a validated POSIX folder', async () => {
+    const dialog = { showOpenDialog: vi.fn(async () => ({ canceled: false, filePaths: ['/home/me/Downloads/../Pictures'] })) };
+    const h = createIpcHandlers({ dialog, shell: {}, fs: makeFs(), clipboard: {}, getMainWindow: () => null, platform: 'linux' });
+    await expect(h.selectFolder('organize')).resolves.toBe('/home/me/Pictures');
   });
 });

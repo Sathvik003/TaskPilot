@@ -1,12 +1,55 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Eye, FileWarning, RefreshCw, Shuffle, XCircle } from 'lucide-react';
-import { checkSelection, cloudApi, pollJob, uploadFiles } from '../../services/cloudApi';
+import { CheckCircle2, Download, Eye, FileWarning, RefreshCw, Shuffle, XCircle } from 'lucide-react';
+import { CONVERTER_EXTENSIONS, cloudApi, pollJob, selectConvertibleFiles, uploadFiles } from '../../services/cloudApi';
 import CloudFilePicker from './CloudFilePicker';
+import QualityBadge from '../converter/QualityBadge';
+import { isExactLayoutName } from '../converter/qualityHelpers';
 import { DownloadLink, ErrorBanner, JobFooter, ProgressCard } from './cloudShared';
 import { rememberedJob, rememberJob, uploadDetail, useCloudLimits } from './cloudHelpers';
+import ConnectedSteps from '../motion/ConnectedSteps';
+import { burst } from '../motion/particleBurst';
+
+const CLOUD_STEPS = ['Upload', 'Choose format', 'Convert', 'Download'];
+
+/** Where the web converter is in its workflow, for the connected step indicator. */
+function cloudStep(stage, uploadProgress, job, outputCount) {
+  if (stage === 'uploading') {
+    return { current: 0, fraction: uploadProgress?.totalBytes ? uploadProgress.sentBytes / uploadProgress.totalBytes : 0 };
+  }
+  if (stage === 'choose') return { current: 1 };
+  if (stage === 'working' || stage === 'stalled') return { current: 2, fraction: (job?.progress_pct || 0) / 100 };
+  if (stage === 'done') return outputCount > 0 ? { current: CLOUD_STEPS.length } : { current: 2, failed: true };
+  return { current: 0 };
+}
 
 const JOB_KEY = 'taskpilot.cloud.converterJob';
-const ACCEPT = '.png,.jpg,.jpeg,.webp,.gif,.bmp,.pdf,.docx,.pptx,.xlsx,.csv,.txt,.md,.html,.htm,.json';
+
+/** Files of the last selection that were not uploaded, each with the reason. */
+function SkippedFiles({ files, onDismiss }) {
+  if (!files?.length) return null;
+  return (
+    <div role="status" className="px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1.5" data-testid="cloud-skipped-files">
+      <div className="flex items-center gap-2 font-semibold">
+        <FileWarning size={14} className="flex-shrink-0" />
+        <span className="flex-1">
+          {files.length === 1 ? '1 file was not added' : `${files.length} files were not added`} and won&apos;t be converted:
+        </span>
+        {onDismiss && (
+          <button type="button" onClick={onDismiss} className="font-semibold underline cursor-pointer">
+            Dismiss
+          </button>
+        )}
+      </div>
+      <ul className="space-y-0.5 pl-6 list-disc">
+        {files.map((f, i) => (
+          <li key={`${f.name}-${i}`}>
+            <span className="font-medium">{f.name}</span>: {f.reason}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 export function CloudPreview({ jobId, file, onClose }) {
   const [data, setData] = useState(null);
@@ -88,22 +131,29 @@ export default function CloudConverterView() {
   const limits = useCloudLimits();
   const [job, setJob] = useState(null);
   const [inspection, setInspection] = useState(null);
-  const [stage, setStage] = useState('idle'); // idle | uploading | choose | working | done
+  const [stage, setStage] = useState('idle'); // idle | uploading | choose | working | stalled | done
   const [uploadProgress, setUploadProgress] = useState(null);
   const [target, setTarget] = useState(null);
   const [mode, setMode] = useState(null);
   const [previewFile, setPreviewFile] = useState(null);
   const [error, setError] = useState(null);
+  const [skipped, setSkipped] = useState([]);
+  const resultTitleRef = useRef(null);
+  const burstJobRef = useRef(null);
   const mounted = useRef(true);
+  const pollAbort = useRef(null);
+  const extensions = limits?.converter_extensions?.length ? limits.converter_extensions : CONVERTER_EXTENSIONS;
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      pollAbort.current?.abort();
     };
   }, []);
 
   const reset = useCallback(() => {
+    pollAbort.current?.abort();
     rememberJob(JOB_KEY, null);
     setJob(null);
     setInspection(null);
@@ -113,15 +163,42 @@ export default function CloudConverterView() {
     setStage('idle');
     setUploadProgress(null);
     setError(null);
+    setSkipped([]);
   }, []);
 
+  // Leaving a batch that was never converted releases it (its files are deleted at once,
+  // so it stops counting toward the active-job limit). Finished jobs need no release: the
+  // server no longer counts them, and their downloads stay in Processing History.
+  const discardUnconverted = useCallback(() => {
+    if (job?.job_id && job.status === 'UPLOADING') cloudApi.deleteJob(job.job_id).catch(() => {});
+    reset();
+  }, [job, reset]);
+
   const follow = useCallback(async (jobId) => {
+    pollAbort.current?.abort();
+    const controller = new AbortController();
+    pollAbort.current = controller;
     setStage('working');
-    const finished = await pollJob(jobId, { onUpdate: (j) => mounted.current && setJob(j) });
+    setError(null);
+    let finished;
+    try {
+      finished = await pollJob(jobId, { onUpdate: (j) => mounted.current && setJob(j), signal: controller.signal });
+    } catch (err) {
+      if (err?.name === 'AbortError' || !mounted.current) return;
+      if (err?.status === 404 || err?.status === 410) {
+        rememberJob(JOB_KEY, null);
+        setError(err.message);
+        setStage('idle');
+        return;
+      }
+      setError(err.message || 'The conversion status could not be checked.');
+      setStage('stalled'); // never an endless spinner: the user can check again
+      return;
+    }
     if (!mounted.current) return;
     setJob(finished);
     if (finished.status === 'FAILED') setError(finished.error_message || 'The conversion failed.');
-    setStage('done');
+    setStage(finished.status === 'PROCESSING' ? 'stalled' : 'done');
   }, []);
 
   const loadInspection = useCallback(async (jobId) => {
@@ -155,39 +232,52 @@ export default function CloudConverterView() {
   const handleFiles = useCallback(
     async (files) => {
       setError(null);
-      const check = checkSelection(files, limits);
-      if (!check.ok) {
-        setError(check.message);
+      // Files that cannot be converted are left out one by one, with the reason; the
+      // rest of the selection goes ahead.
+      const { accepted, rejected, batchError } = selectConvertibleFiles(files, limits, extensions);
+      setSkipped(rejected);
+      if (batchError) {
+        setError(batchError);
         return;
       }
-      const names = new Set();
-      for (const f of files) {
-        if (names.has(f.name.toLowerCase())) {
-          setError(`Two selected files are both named "${f.name}". Rename one and try again.`);
-          return;
-        }
-        names.add(f.name.toLowerCase());
+      if (accepted.length === 0) {
+        setError(rejected.length === 1 ? "The selected file can't be converted." : "None of the selected files can be converted.");
+        return;
       }
       setStage('uploading');
       let created = null;
+      const refused = [];
       try {
         created = await cloudApi.createJob('converter');
         rememberJob(JOB_KEY, created.job_id);
         setJob(created);
-        await uploadFiles(
+        const uploaded = await uploadFiles(
           created.job_id,
-          files.map((file) => ({ file, name: file.name })),
-          { onProgress: (p) => mounted.current && setUploadProgress(p) },
+          accepted.map((file) => ({ file, name: file.name })),
+          { onProgress: (p) => mounted.current && setUploadProgress(p), continueOnReject: true, rejected: refused },
         );
+        if (!mounted.current) return;
+        if (refused.length) setSkipped((prev) => [...prev, ...refused]);
+        if (uploaded.length === 0) {
+          cloudApi.deleteJob(created.job_id).catch(() => {});
+          rememberJob(JOB_KEY, null);
+          setJob(null);
+          setStage('idle');
+          setUploadProgress(null);
+          setError('None of the selected files could be uploaded.');
+          return;
+        }
         await loadInspection(created.job_id);
       } catch (err) {
         if (!mounted.current) return;
         if (created) cloudApi.deleteJob(created.job_id).catch(() => {});
+        const keep = [...rejected, ...refused];
         reset();
+        setSkipped(keep);
         setError(err.message);
       }
     },
-    [limits, loadInspection, reset],
+    [extensions, limits, loadInspection, reset],
   );
 
   const selectedTarget = inspection?.compatible_targets?.find((t) => t.target_format === target) || null;
@@ -197,14 +287,38 @@ export default function CloudConverterView() {
     setError(null);
     try {
       await cloudApi.convert(job.job_id, target, mode);
-      await follow(job.job_id);
     } catch (err) {
+      if (!mounted.current) return;
+      // The request may have reached the server even though no answer came back: look
+      // at the job before reporting a failure, so a started conversion is followed.
+      if (err?.isNetworkError || err?.isTimeout || err?.status >= 500) {
+        try {
+          const current = await cloudApi.getJob(job.job_id, { timeoutMs: 30000 });
+          if (current && current.status !== 'UPLOADING') {
+            await follow(job.job_id);
+            return;
+          }
+        } catch {
+          // fall through to the original error
+        }
+      }
       if (mounted.current) setError(err.message);
+      return;
     }
+    await follow(job.job_id);
   }, [follow, job, mode, target]);
 
   const items = job?.result?.items || [];
   const outputsById = Object.fromEntries((job?.outputs || []).map((o) => [o.file_id, o]));
+  const outputCount = job?.outputs?.length || 0;
+  const doneJob = stage === 'done' && outputCount > 0 ? job?.job_id : null;
+
+  // One particle burst when a conversion finishes with downloads ready (interaction 22).
+  useEffect(() => {
+    if (!doneJob || burstJobRef.current === doneJob) return;
+    burstJobRef.current = doneJob;
+    burst(resultTitleRef.current);
+  }, [doneJob]);
 
   return (
     <div className="max-w-5xl mx-auto px-6 py-8 space-y-5 animate-fade-in">
@@ -218,9 +332,14 @@ export default function CloudConverterView() {
         </div>
       </div>
 
-      <ErrorBanner message={error} onDismiss={() => setError(null)} />
+      <div className="desk-card rounded-2xl px-5 py-3.5">
+        <ConnectedSteps label="Conversion steps" steps={CLOUD_STEPS} {...cloudStep(stage, uploadProgress, job, outputCount)} />
+      </div>
 
-      {stage === 'idle' && <CloudFilePicker onFiles={handleFiles} accept={ACCEPT} limits={limits} />}
+      <ErrorBanner message={error} onDismiss={() => setError(null)} />
+      <SkippedFiles files={skipped} onDismiss={() => setSkipped([])} />
+
+      {stage === 'idle' && <CloudFilePicker onFiles={handleFiles} accept={extensions.join(',')} limits={limits} />}
 
       {stage === 'uploading' && (
         <ProgressCard
@@ -297,39 +416,97 @@ export default function CloudConverterView() {
               Convert {inspection.valid_count} file{inspection.valid_count === 1 ? '' : 's'}
             </button>
           </div>
-          <JobFooter job={job} onDeleted={reset} onNew={reset} newLabel="Choose other files" />
+          <JobFooter job={job} onDeleted={reset} onNew={discardUnconverted} newLabel="Choose other files" />
         </>
       )}
 
       {stage === 'working' && <ProgressCard label={job?.phase_label || 'Converting...'} pct={job?.progress_pct ?? null} />}
 
+      {stage === 'stalled' && job && (
+        <div className="desk-card rounded-2xl p-5 space-y-3" data-testid="cloud-converter-stalled">
+          <p className="text-sm font-semibold text-[#191A1D]">{job.phase_label || 'Converting...'}</p>
+          <p className="text-xs text-[#85858D]">
+            The conversion may still be running on the server. Check again in a moment; if it has finished, the results appear here.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => follow(job.job_id)}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#7770E8] hover:bg-[#5E56D6] text-white text-xs font-semibold cursor-pointer"
+            >
+              <RefreshCw size={14} /> Check again
+            </button>
+            <button
+              type="button"
+              onClick={reset}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#F5F5F2] hover:bg-[#EAEAE4] border border-[#191A1D]/[0.1] text-xs font-semibold text-[#191A1D] cursor-pointer"
+            >
+              Start over
+            </button>
+          </div>
+        </div>
+      )}
+
       {stage === 'done' && job && (
         <>
           <div className="desk-card rounded-2xl p-5 space-y-3" data-testid="cloud-converter-result">
-            <h3 className="text-sm font-bold text-[#191A1D] font-display">{job.phase_label}</h3>
+            <div className="flex flex-wrap items-center gap-3">
+              <h3 ref={resultTitleRef} className="flex-1 text-sm font-bold text-[#191A1D] font-display">{job.phase_label}</h3>
+              {job.files_available && outputCount > 1 && (
+                <a
+                  href={cloudApi.downloadAllUrl(job.job_id)}
+                  download="TaskPilot-converted.zip"
+                  rel="noopener"
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#191A1D] hover:bg-black text-white text-xs font-semibold"
+                >
+                  <Download size={14} /> Download all ({outputCount} files, ZIP)
+                </a>
+              )}
+            </div>
             {items.map((item, i) => {
-              const out = item.output_file_id ? outputsById[item.output_file_id] : null;
+              const ids = item.output_file_ids?.length ? item.output_file_ids : item.output_file_id ? [item.output_file_id] : [];
+              const outs = ids.map((id) => outputsById[id]).filter(Boolean);
               return (
-                <div key={`${item.name}-${i}`} className="flex flex-wrap items-center gap-3 text-xs">
-                  {item.status === 'COMPLETED' ? (
-                    <CheckCircle2 size={14} className="text-emerald-600" />
-                  ) : (
-                    <XCircle size={14} className="text-red-600" />
+                <div key={`${item.name}-${i}`} className="space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-3">
+                    {item.status === 'COMPLETED' ? (
+                      <CheckCircle2 size={14} className="text-emerald-600" />
+                    ) : item.status === 'SKIPPED' ? (
+                      <FileWarning size={14} className="text-amber-600" />
+                    ) : (
+                      <XCircle size={14} className="text-red-600" />
+                    )}
+                    <span className="flex-1 min-w-[160px] truncate text-[#191A1D]">{item.name}</span>
+                    {item.status === 'COMPLETED' && <QualityBadge quality={item.quality} />}
+                    {outs.length > 1 && <span className="text-[#85858D]">{outs.length} files</span>}
+                    {outs.length === 0 && (
+                      <span className={item.status === 'SKIPPED' ? 'text-amber-800' : 'text-red-700'}>
+                        {item.status === 'SKIPPED' ? `Skipped: ${item.error_message || 'cannot be converted.'}` : item.error_message || 'Not converted'}
+                      </span>
+                    )}
+                  </div>
+                  {item.status === 'COMPLETED' && item.quality?.summary && (
+                    <p className="pl-6 text-[11px] text-[#5A5B63]">{item.quality.summary}</p>
                   )}
-                  <span className="flex-1 min-w-[160px] truncate text-[#191A1D]">{item.name}</span>
-                  {out ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => setPreviewFile(out)}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#F5F5F2] hover:bg-[#EAEAE4] border border-[#191A1D]/[0.1] font-semibold cursor-pointer"
-                      >
-                        <Eye size={13} /> Preview
-                      </button>
-                      <DownloadLink jobId={job.job_id} file={out} />
-                    </>
-                  ) : (
-                    <span className="text-red-700">{item.error_message || 'Not converted'}</span>
+                  {outs.length > 0 && (
+                    <div className={`flex flex-wrap items-center gap-2 ${outs.length > 1 ? 'pl-6' : ''}`}>
+                      {outs.map((out) => (
+                        <span key={out.file_id} className="inline-flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setPreviewFile(out)}
+                            aria-label={`Preview ${out.name}`}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#F5F5F2] hover:bg-[#EAEAE4] border border-[#191A1D]/[0.1] font-semibold cursor-pointer"
+                          >
+                            <Eye size={13} /> Preview
+                          </button>
+                          <DownloadLink jobId={job.job_id} file={out} />
+                          {isExactLayoutName(out.name) && (
+                            <span className="text-[11px] text-[#5A5B63]">Exact layout copy: image-based, text not editable</span>
+                          )}
+                        </span>
+                      ))}
+                    </div>
                   )}
                 </div>
               );

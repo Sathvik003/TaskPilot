@@ -32,6 +32,7 @@ export async function callDesktop(fn, ...args) {
     status: Number.isFinite(e.status) ? e.status : 0,
     retryAfterSeconds: Number.isFinite(e.retryAfterSeconds) ? e.retryAfterSeconds : null,
     isNetworkError: Boolean(e.isNetworkError),
+    code: e.code === 'email_unavailable' || e.code === 'email_send_failed' ? e.code : null,
   });
 }
 

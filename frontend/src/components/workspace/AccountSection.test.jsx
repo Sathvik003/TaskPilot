@@ -140,7 +140,7 @@ describe('AccountSection', () => {
     renderAccount();
     await screen.findByText('alice@example.com');
     await user.click(screen.getAllByRole('button', { name: 'Sign out' }).at(-1));
-    expect(await screen.findByText(/Cannot reach the TaskPilot authentication service/)).toBeInTheDocument();
+    expect(await screen.findByText(/No connection to the TaskPilot server/)).toBeInTheDocument();
     expect(screen.getByText('alice@example.com')).toBeInTheDocument();
   });
 

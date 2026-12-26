@@ -9,6 +9,7 @@ import {
   History,
   Sparkles,
 } from 'lucide-react';
+import AnimatedNumber from '../motion/AnimatedNumber';
 import {
   DEMO_FOLDERS,
   formatShortDate,
@@ -98,7 +99,7 @@ export default function WorkspaceSummary({
             <Files size={13} className="text-[#7770E8]" />
           </div>
           <div className="text-lg font-bold font-display text-[#191A1D]">
-            {totalFiles.toLocaleString()}
+            <AnimatedNumber value={totalFiles} />
           </div>
         </div>
 
@@ -108,7 +109,7 @@ export default function WorkspaceSummary({
             <Folder size={13} className="text-[#6488B4]" />
           </div>
           <div className="text-lg font-bold font-display text-[#191A1D]">
-            {totalFolders.toLocaleString()}
+            <AnimatedNumber value={totalFolders} />
           </div>
         </div>
 
@@ -128,7 +129,7 @@ export default function WorkspaceSummary({
             <Copy size={13} className="text-[#C28258]" />
           </div>
           <div className="text-lg font-bold font-display text-[#191A1D]">
-            {dupGroups.toLocaleString()}
+            <AnimatedNumber value={dupGroups} />
           </div>
         </div>
 
@@ -138,7 +139,7 @@ export default function WorkspaceSummary({
             <FolderMinus size={13} className="text-[#4C9187]" />
           </div>
           <div className="text-lg font-bold font-display text-[#191A1D]">
-            {emptyCount.toLocaleString()}
+            <AnimatedNumber value={emptyCount} />
           </div>
         </div>
       </div>
