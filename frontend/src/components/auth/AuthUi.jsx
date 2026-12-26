@@ -1,4 +1,5 @@
 import { AlertCircle, Check, CheckCircle2, Copy, FolderTree, Info, Layers, Loader2, RefreshCw, ShieldCheck } from 'lucide-react';
+import DownloadForWindows from './DownloadForWindows';
 
 export function BrandMark({ size = 'md' }) {
   const box = size === 'lg' ? 'w-11 h-11 rounded-2xl' : 'w-9 h-9 rounded-xl';
@@ -57,6 +58,7 @@ export function AuthLayout({ children }) {
             <ShieldCheck size={13} className="text-[#7770E8]" />
             Passwordless sign-in. Your local files never leave this device.
           </p>
+          <DownloadForWindows className="max-w-sm" />
         </aside>
 
         <main className="w-full max-w-md mx-auto lg:mx-0 animate-slide-up">
@@ -64,6 +66,10 @@ export function AuthLayout({ children }) {
             <BrandMark />
           </div>
           <div className="frosted-panel rounded-3xl p-6 sm:p-8 shadow-[0_24px_60px_-28px_rgba(20,20,25,0.25)]">{children}</div>
+          {/* The side panel is hidden below lg: offer the download under the sign-in card. */}
+          <div className="lg:hidden mt-5">
+            <DownloadForWindows />
+          </div>
         </main>
       </div>
     </div>
