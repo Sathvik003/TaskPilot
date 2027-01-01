@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AUTH_TIMEOUT_MS, AuthApiError, WARMUP_HINT_MS, authApi, configureAuthRetries, onServerWarmup } from './authApi';
+import { AUTH_TIMEOUT_MS, AuthApiError, WARMUP_HINT_MS, authApi, configureAuthRetries, onServerWarmup, trackSlowRequest } from './authApi';
 import { CAPABILITIES, installFakeBackend } from '../test/fakeAuthBackend';
 
 describe('authApi: cold starts, timeouts and delivery errors', () => {
@@ -91,6 +91,25 @@ describe('authApi: cold starts, timeouts and delivery errors', () => {
     expect(events).toEqual([true]);
     resolveFetch();
     await pending;
+    expect(events).toEqual([true, false]);
+    unsubscribe();
+  });
+
+  it('shows the warm-up notice for a slow desktop request, and only while it is pending', async () => {
+    vi.useFakeTimers();
+    const events = [];
+    const unsubscribe = onServerWarmup((waking) => events.push(waking));
+
+    await expect(trackSlowRequest(Promise.resolve('fast'))).resolves.toBe('fast');
+    await vi.advanceTimersByTimeAsync(WARMUP_HINT_MS * 2);
+    expect(events).toEqual([]); // a fast answer never flashes the notice
+
+    let reject;
+    const slow = trackSlowRequest(new Promise((_r, rej) => { reject = rej; })).catch((e) => e);
+    await vi.advanceTimersByTimeAsync(WARMUP_HINT_MS + 10);
+    expect(events).toEqual([true]);
+    reject(new Error('unavailable'));
+    expect((await slow).message).toBe('unavailable'); // errors pass through unchanged
     expect(events).toEqual([true, false]);
     unsubscribe();
   });

@@ -36,6 +36,10 @@ const MIN_REFRESH_DELAY_MS = 15_000;
 const ACCESS_MIN_VALIDITY_MS = 30_000;
 const RETRY_BASE_MS = 60_000;
 const RETRY_MAX_MS = 5 * 60_000;
+// The production API sleeps when idle (free hosting). While it starts, its gateway answers
+// 502/503/504 without reaching TaskPilot; sign-in requests then wait for it to come up.
+const WAKE_DEADLINE_MS = 90_000;
+const WAKE_POLL_MS = 3_000;
 const CLOCK_TICK_MS = 60_000;
 const LAST_SEEN_PERSIST_MS = 5 * 60_000;
 const ONBOARDING_TTL_MS = 14 * 60_000; // server onboarding token lives 15 minutes
@@ -98,7 +102,12 @@ function toUserError(err, fallbackNetworkMessage = MESSAGES.unreachable) {
     return new AuthUserError(err.serverMessage || MESSAGES.serviceUnavailable, { status: 503, code: err.code });
   }
   if (err instanceof CloudNetworkError) {
-    const message = err.kind === 'timeout' && fallbackNetworkMessage === MESSAGES.unreachable ? MESSAGES.timedOut : fallbackNetworkMessage;
+    let message = fallbackNetworkMessage;
+    if (fallbackNetworkMessage === MESSAGES.unreachable) {
+      // A gateway answer means the internet works but the service is down or still starting.
+      if (err.kind === 'timeout') message = MESSAGES.timedOut;
+      else if (err.kind === 'gateway') message = MESSAGES.serviceUnavailable;
+    }
     return new AuthUserError(message, { isNetworkError: true });
   }
   if (err instanceof CloudHttpError) {
@@ -685,10 +694,48 @@ class AuthManager {
     return { ok: true };
   }
 
+  // ── waking a sleeping API ───────────────────────────────────────────
+  /**
+   * Waits until the API answers (any HTTP reply from TaskPilot itself), polling the harmless
+   * capabilities endpoint while the hosting gateway reports the service as starting.
+   * Resolves false on a timeout, a real network failure, or after WAKE_DEADLINE_MS.
+   */
+  async #wakeServer() {
+    const deadline = this.#now() + WAKE_DEADLINE_MS;
+    for (;;) {
+      try {
+        await this.#cloud.get('/capabilities');
+        return true;
+      } catch (err) {
+        if (err instanceof CloudServiceUnavailableError || err instanceof CloudHttpError) return true; // TaskPilot answered
+        if (!(err instanceof CloudNetworkError) || err.kind !== 'gateway') return false;
+        if (this.#now() + WAKE_POLL_MS > deadline) return false;
+        await new Promise((resolve) => this.#timers.setTimeout(resolve, WAKE_POLL_MS));
+      }
+    }
+  }
+
+  /**
+   * Runs a sign-in request; when the hosting gateway answered instead of TaskPilot (the
+   * request never reached the service, so nothing was sent or used up), waits for the
+   * service to start and tries exactly once more.
+   */
+  async #withWake(send) {
+    try {
+      return await send();
+    } catch (err) {
+      const gateway = err instanceof CloudNetworkError && !(err instanceof CloudServiceUnavailableError) && err.kind === 'gateway';
+      if (!gateway) throw err;
+      this.#log('sign-in service is starting; waiting for it');
+      if (!(await this.#wakeServer())) throw err;
+      return send();
+    }
+  }
+
   // ── sign-in: email one-time code ───────────────────────────────────
   async requestLoginCode(email) {
     try {
-      const resp = await this.#cloud.post('/otp/request', { email });
+      const resp = await this.#withWake(() => this.#cloud.post('/otp/request', { email }));
       return { message: resp && typeof resp.message === 'string' ? resp.message : null };
     } catch (err) {
       throw toUserError(err);
@@ -697,15 +744,17 @@ class AuthManager {
 
   async startRegistration(form) {
     try {
-      const resp = await this.#cloud.post('/register/start', {
-        full_name: form.fullName,
-        email: form.email,
-        phone_number: form.phoneNumber || null,
-        accepted_terms: form.acceptedTerms === true,
-        accepted_privacy: form.acceptedPrivacy === true,
-        terms_version: form.termsVersion || null,
-        privacy_version: form.privacyVersion || null,
-      });
+      const resp = await this.#withWake(() =>
+        this.#cloud.post('/register/start', {
+          full_name: form.fullName,
+          email: form.email,
+          phone_number: form.phoneNumber || null,
+          accepted_terms: form.acceptedTerms === true,
+          accepted_privacy: form.acceptedPrivacy === true,
+          terms_version: form.termsVersion || null,
+          privacy_version: form.privacyVersion || null,
+        }),
+      );
       return { message: resp && typeof resp.message === 'string' ? resp.message : null };
     } catch (err) {
       throw toUserError(err);
@@ -715,7 +764,9 @@ class AuthManager {
   async verifyCode({ email, otp, purpose }) {
     let resp;
     try {
-      resp = await this.#cloud.post('/desktop/otp/verify', { email, otp, purpose, device_label: this.#deviceLabel });
+      resp = await this.#withWake(() =>
+        this.#cloud.post('/desktop/otp/verify', { email, otp, purpose, device_label: this.#deviceLabel }),
+      );
     } catch (err) {
       throw toUserError(err);
     }

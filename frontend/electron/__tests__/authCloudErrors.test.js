@@ -245,10 +245,12 @@ describe('desktop sign-in: requesting an email code', () => {
     expect(err.message).not.toContain(OTP);
   });
 
-  it('503 without an error body, 502 and 504 are "can\'t reach" network errors', async () => {
+  it('503 without an error body, 502 and 504 say the service is unavailable, not "check your internet"', async () => {
     for (const handler of [() => empty(503), () => html(503), () => empty(502), () => json(502, { detail: 'x' }), () => html(504)]) {
-      const { err } = await requestWith(handler);
-      expect(err).toMatchObject({ message: MESSAGES.unreachable, isNetworkError: true, status: 0, code: null });
+      const { ctx, err } = await requestWith(handler);
+      expect(err).toMatchObject({ message: MESSAGES.serviceUnavailable, isNetworkError: true, status: 0, code: null });
+      // TaskPilot itself answered the wake check, so the request was retried exactly once
+      expect(ctx.net.calls.filter((c) => c.key === 'POST /otp/request')).toHaveLength(2);
     }
   });
 
@@ -265,6 +267,90 @@ describe('desktop sign-in: requesting an email code', () => {
       expect(err).toMatchObject({ message: 'Request rejected.', status, isNetworkError: false });
       expect(ctx.manager.getStatus().state).toBe('signed_out');
     }
+  });
+});
+
+// ── 2b. a sleeping API (free hosting) is woken up, then the request is retried ──
+describe('desktop sign-in: waking a sleeping sign-in service', () => {
+  const settle = async () => { for (let i = 0; i < 30; i += 1) await new Promise((r) => setImmediate(r)); };
+  const keys = (ctx) => ctx.net.calls.map((c) => c.key);
+  /** Runs the wake loop's poll timers, moving the clock, until the request settles. */
+  async function drive(ctx, promise) {
+    let done = false;
+    const result = promise.then((v) => { done = true; return v; }, (e) => { done = true; throw e; });
+    result.catch(() => {}); // handled by the caller once the loop ends
+    for (let i = 0; i < 100 && !done; i += 1) {
+      await settle();
+      const due = [...ctx.timers.pending.entries()].filter(([, t]) => t.kind === 'timeout' && t.ms === 3_000);
+      for (const [key, t] of due) {
+        ctx.timers.pending.delete(key);
+        ctx.clock.now += t.ms;
+        t.fn();
+      }
+    }
+    return result;
+  }
+  function onceThen(first, then) {
+    let n = 0;
+    return (...args) => (n++ === 0 ? first(...args) : then(...args));
+  }
+
+  it('a gateway answer while the service starts: wakes it, retries once, and the code is sent', async () => {
+    const ctx = setup();
+    await ctx.manager.init();
+    ctx.net.routes['POST /otp/request'] = onceThen(() => empty(503), () => json(200, { message: 'sent' }));
+    ctx.net.routes['GET /capabilities'] = () => json(200, { email_mode: 'brevo' });
+    await ctx.manager.requestLoginCode('user-1@example.test');
+    expect(keys(ctx)).toEqual(['POST /otp/request', 'GET /capabilities', 'POST /otp/request']);
+    expect(ctx.logs.some((l) => /starting/.test(l))).toBe(true);
+  });
+
+  it('keeps polling while the gateway is still starting, then signs in', async () => {
+    const ctx = setup();
+    await ctx.manager.init();
+    ctx.net.routes['POST /desktop/otp/verify'] = onceThen(() => html(502), ctx.net.routes['POST /desktop/otp/verify']);
+    let polls = 0;
+    ctx.net.routes['GET /capabilities'] = () => (++polls < 3 ? empty(503) : json(200, {}));
+    await drive(ctx, ctx.manager.verifyCode({ email: 'user-1@example.test', otp: OTP, purpose: 'login' }));
+    expect(polls).toBe(3);
+    expect(ctx.manager.getStatus()).toMatchObject({ state: 'authenticated', mode: 'online' });
+    expect(keys(ctx).filter((k) => k === 'POST /desktop/otp/verify')).toHaveLength(2);
+    expectNoSecrets(ctx, [OTP]);
+  });
+
+  it('gives up after the wake deadline with "temporarily unavailable", never "check your internet"', async () => {
+    const ctx = setup();
+    await ctx.manager.init();
+    ctx.net.routes['POST /otp/request'] = () => empty(504);
+    let polls = 0;
+    ctx.net.routes['GET /capabilities'] = () => { polls += 1; return empty(503); };
+    const started = ctx.clock.now;
+    const err = await caught(drive(ctx, ctx.manager.requestLoginCode('user-1@example.test')));
+    expect(err).toMatchObject({ message: MESSAGES.serviceUnavailable, isNetworkError: true });
+    expect(ctx.clock.now - started).toBeLessThanOrEqual(90_000);
+    expect(polls).toBeGreaterThan(20);
+    // the request itself is not retried when the service never came up
+    expect(keys(ctx).filter((k) => k === 'POST /otp/request')).toHaveLength(1);
+  });
+
+  it('a real network failure or a timeout is not retried and does not poll', async () => {
+    for (const [handler, message] of [[dnsFailure, MESSAGES.unreachable], [hangUntilAborted, MESSAGES.timedOut]]) {
+      const ctx = setup({ timeoutMs: 50 });
+      await ctx.manager.init();
+      ctx.net.routes['POST /otp/request'] = handler;
+      const err = await caught(ctx.manager.requestLoginCode('user-1@example.test'));
+      expect(err).toMatchObject({ message, isNetworkError: true });
+      expect(keys(ctx)).not.toContain('GET /capabilities');
+    }
+  });
+
+  it('a 503 with a TaskPilot message (e.g. email unavailable) is shown as is, with no wake or retry', async () => {
+    const ctx = setup();
+    await ctx.manager.init();
+    ctx.net.routes['POST /otp/request'] = () => json(503, { detail: EMAIL_UNAVAILABLE });
+    const err = await caught(ctx.manager.requestLoginCode('user-1@example.test'));
+    expect(err.message).toBe(EMAIL_UNAVAILABLE);
+    expect(keys(ctx).filter((k) => k !== 'GET /jwks')).toEqual(['POST /otp/request']);
   });
 });
 

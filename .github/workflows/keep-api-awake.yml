@@ -1,0 +1,38 @@
+# Keeps the free Render API from going to sleep.
+#
+# Render's free plan stops the API after ~15 minutes without traffic; the next visitor then
+# waits up to a minute ("Waking up TaskPilot…"). This job calls the public health check
+# every 10 minutes so the API stays awake. It sends no credentials and changes nothing.
+#
+# Notes:
+# - GitHub may run scheduled jobs late (sometimes 10–30 minutes) under load, so an
+#   occasional cold start can still happen. An external monitor (UptimeRobot,
+#   cron-job.org) pinging /health every 5 minutes is more punctual; a paid Render
+#   instance removes sleeping entirely.
+# - GitHub disables scheduled workflows after 60 days without repository activity.
+#   Re-enable it from the Actions tab if that happens.
+# - One always-on free service fits within Render's 750 free instance hours a month.
+name: Keep API awake
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: keep-api-awake
+  cancel-in-progress: true
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping the API health check
+        run: |
+          curl --fail --silent --show-error --max-time 90 \
+            --retry 4 --retry-delay 15 --retry-all-errors \
+            --output /dev/null --write-out "HTTP %{http_code} in %{time_total}s\n" \
+            https://taskpilot-api-a9sf.onrender.com/health

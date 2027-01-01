@@ -76,6 +76,24 @@ function changeSlow(delta) {
   if (before !== after) warmupListeners.forEach((fn) => fn(after));
 }
 
+/**
+ * Reports `promise` as a slow server request after WARMUP_HINT_MS, like the web requests
+ * below. The desktop app uses it for sign-in calls made through the Electron main process.
+ */
+export async function trackSlowRequest(promise) {
+  let marked = false;
+  const timer = setTimeout(() => {
+    marked = true;
+    changeSlow(+1);
+  }, WARMUP_HINT_MS);
+  try {
+    return await promise;
+  } finally {
+    clearTimeout(timer);
+    if (marked) changeSlow(-1);
+  }
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const NETWORK_MESSAGE = "No connection to the TaskPilot server. Check your internet connection and try again.";

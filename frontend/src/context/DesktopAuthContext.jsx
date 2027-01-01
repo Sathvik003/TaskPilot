@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AuthContext } from './authStore';
 import { callDesktop } from '../services/desktopAuthBridge';
+import { onServerWarmup, trackSlowRequest } from '../services/authApi';
 
 /** Main-process session states -> the status values the UI already understands. */
 const STATE_MAP = {
@@ -69,10 +70,14 @@ export function DesktopAuthProvider({ bridge, children }) {
     };
   }, [bridge]);
 
-  const requestLoginCode = useCallback((email) => callDesktop(bridge.requestLoginCode, email), [bridge]);
-  const startRegistration = useCallback((form) => callDesktop(bridge.startRegistration, form), [bridge]);
+  // Email sign-in calls can wait for a sleeping server to start: after a few seconds the
+  // sign-in screen shows the same "waking up" notice as the website.
+  const [serverWaking, setServerWaking] = useState(false);
+  useEffect(() => onServerWarmup(setServerWaking), []);
+  const requestLoginCode = useCallback((email) => trackSlowRequest(callDesktop(bridge.requestLoginCode, email)), [bridge]);
+  const startRegistration = useCallback((form) => trackSlowRequest(callDesktop(bridge.startRegistration, form)), [bridge]);
   const verifyCode = useCallback(
-    ({ email, otp, purpose }) => callDesktop(bridge.verifyCode, { email, otp, purpose }),
+    ({ email, otp, purpose }) => trackSlowRequest(callDesktop(bridge.verifyCode, { email, otp, purpose })),
     [bridge],
   );
   const completeGoogleRegistration = useCallback(
@@ -128,6 +133,7 @@ export function DesktopAuthProvider({ bridge, children }) {
       },
       capabilities,
       capabilitiesError,
+      serverWaking,
       reloadCapabilities: loadCapabilities,
       requestLoginCode,
       startRegistration,
@@ -149,6 +155,7 @@ export function DesktopAuthProvider({ bridge, children }) {
       main,
       capabilities,
       capabilitiesError,
+      serverWaking,
       loadCapabilities,
       requestLoginCode,
       startRegistration,
